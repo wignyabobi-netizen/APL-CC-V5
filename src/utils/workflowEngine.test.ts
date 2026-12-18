@@ -385,3 +385,143 @@ test('compileWorkflowExecutionPlan detects cycles and sanitizes bridge run IDs',
   const safeId = sanitizeWorkflowRunConversationId('run:123', 'agent:project:architect', 1);
   assert.match(safeId, /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
 });
+
+test('Main Claude Coordinator workflow compiles full plan and synchronizes strictly from native Agent Teams runtime events', async () => {
+  const engine = await import('./workflowEngine');
+  const fsMod = await import('node:fs');
+  const pathMod = await import('node:path');
+
+  const connections: WorkflowConnection[] = [
+    {
+      id: 'c1',
+      sourceNodeId: 'agent:project:architect',
+      targetNodeId: 'agent:project:backend',
+      type: 'handoff',
+      label: 'Design->API',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'c2',
+      sourceNodeId: 'agent:project:architect',
+      targetNodeId: 'agent:project:frontend',
+      type: 'handoff',
+      label: 'Design->UI',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'c3',
+      sourceNodeId: 'agent:project:backend',
+      targetNodeId: 'agent:project:reviewer',
+      type: 'handoff',
+      label: 'Backend->Review',
+      reviewGate: true,
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'c4',
+      sourceNodeId: 'agent:project:frontend',
+      targetNodeId: 'agent:project:reviewer',
+      type: 'handoff',
+      label: 'Frontend->Review',
+      createdBy: 'user',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const plan = engine.compileWorkflowExecutionPlan({
+    sessionId: 'conv-coord-1',
+    nodes: NODES,
+    connections,
+    customAgents: AGENTS,
+  });
+
+  const coordPrompt = engine.buildCoordinatorWorkflowPrompt({
+    plan,
+    rootGoal: 'Ship full-stack feature via native Agent Teams',
+    connections,
+    customAgents: AGENTS,
+  });
+  assert.match(coordPrompt, /\[MAIN CLAUDE COORDINATOR DIRECTIVE\]/);
+  assert.match(coordPrompt, /teammateName=architect/);
+  assert.match(coordPrompt, /PARALLEL/);
+  assert.match(coordPrompt, /REVIEW GATE: WAIT FOR APPROVAL/);
+
+  let run = engine.initializeCoordinatorRunSteps(
+    engine.createInitialWorkflowRunState({
+      runId: 'wfr-coord',
+      plan,
+      rootGoal: 'Ship full-stack feature',
+      coordinatorConversationId: 'conv-coord-1',
+    })
+  );
+  // Dispatching prompt MUST NOT mark steps completed
+  assert.equal(run.steps['agent:project:architect'].status, 'running');
+  assert.equal(run.steps['agent:project:backend'].status, 'pending');
+  assert.equal(run.steps['agent:project:reviewer'].status, 'pending');
+
+  // Native teammate events progress wave 0 -> parallel wave 1 -> pause at reviewer gate
+  run = engine.applyCoordinatorTeammateEvent(run, {
+    id: 'tm-architect',
+    name: 'architect',
+    role: 'architect',
+    task: 'Completed schema specification',
+    status: 'completed',
+    startedAt: '10:00:01',
+    source: 'claude-code-runtime',
+  }).nextState;
+  assert.equal(run.steps['agent:project:architect'].status, 'completed');
+  assert.equal(run.steps['agent:project:backend'].status, 'running');
+  assert.equal(run.steps['agent:project:frontend'].status, 'running');
+
+  run = engine.applyCoordinatorTeammateEvent(run, {
+    id: 'tm-backend',
+    name: 'backend',
+    role: 'backend',
+    task: 'Built API routes',
+    status: 'completed',
+    startedAt: '10:00:02',
+    source: 'claude-code-runtime',
+  }).nextState;
+  // Reviewer still waits for frontend before triggering gate
+  assert.equal(run.steps['agent:project:reviewer'].status, 'pending');
+
+  const gateRes = engine.applyCoordinatorTeammateEvent(run, {
+    id: 'tm-frontend',
+    name: 'frontend',
+    role: 'frontend',
+    task: 'Built React view',
+    status: 'completed',
+    startedAt: '10:00:03',
+    source: 'claude-code-runtime',
+  });
+  run = gateRes.nextState;
+  assert.deepEqual(gateRes.newlyPausedGateIds, ['agent:project:reviewer']);
+  assert.equal(run.steps['agent:project:reviewer'].status, 'awaiting-review');
+  assert.equal(run.status, 'paused-review');
+
+  // Approve gate -> reviewer finishes cleanly
+  run = approveWorkflowReviewGate(run, 'agent:project:reviewer');
+  run = engine.applyCoordinatorTeammateEvent(run, {
+    id: 'tm-reviewer',
+    name: 'reviewer',
+    role: 'reviewer',
+    task: 'LGTM',
+    status: 'completed',
+    startedAt: '10:00:05',
+    source: 'claude-code-runtime',
+  }).nextState;
+  assert.equal(run.steps['agent:project:reviewer'].status, 'completed');
+  assert.equal(run.status, 'completed');
+
+  // Ensure StudioContext no longer executes per-node -p workflows via /session/send
+  const ctxSrc = fsMod.readFileSync(
+    pathMod.resolve(process.cwd(), 'src', 'context', 'StudioContext.tsx'),
+    'utf8'
+  );
+  assert.doesNotMatch(ctxSrc, /launchWorkflowStep/);
+  assert.doesNotMatch(ctxSrc, /workflowStepEsRef/);
+});
+

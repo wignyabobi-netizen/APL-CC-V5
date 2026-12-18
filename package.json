@@ -17,6 +17,7 @@
     "lint": "tsc --noEmit",
     "test": "node --import tsx --test src/utils/*.test.ts src/i18n/localization.test.ts tests/security.test.mjs tests/migration.test.mjs tests/contract.test.mjs tests/windows-integration.test.mjs",
     "test:bridge": "node --test local-bridge/bridge.test.js tests/bridge.integration.test.mjs",
+    "smoke:teams": "node scripts/smoke-native-agent-teams.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {

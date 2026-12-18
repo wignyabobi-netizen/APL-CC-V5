@@ -44,9 +44,12 @@ def main():
 
     def terminate_child():
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
         except OSError:
-            pass
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
 
     signal.signal(signal.SIGTERM, lambda _s, _f: terminate_child())
     signal.signal(signal.SIGINT, lambda _s, _f: terminate_child())
@@ -55,6 +58,7 @@ def main():
     stdout_fd = sys.stdout.fileno()
     stdin_buf = b''
     stdin_open = True
+    terminate_requested = False
 
     while True:
         read_fds = [master_fd]
@@ -77,7 +81,10 @@ def main():
                 break
             if not chunk:
                 break
-            os.write(stdout_fd, chunk)
+            try:
+                os.write(stdout_fd, chunk)
+            except OSError:
+                break
 
         if stdin_open and stdin_fd in rlist:
             try:
@@ -103,11 +110,23 @@ def main():
                     if isinstance(b64, str) and b64:
                         raw = base64.b64decode(b64)
                         if raw:
-                            os.write(master_fd, raw)
+                            try:
+                                os.write(master_fd, raw)
+                            except OSError:
+                                pass
                 elif mtype == 'resize':
                     set_winsize(master_fd, msg.get('cols', cols), msg.get('rows', rows))
                 elif mtype == 'terminate':
+                    terminate_requested = True
                     terminate_child()
+
+    if terminate_requested:
+        try:
+            done_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if done_pid == 0:
+                os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
     try:
         os.close(master_fd)

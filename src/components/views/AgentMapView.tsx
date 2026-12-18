@@ -2798,6 +2798,11 @@ export const AgentMapView: React.FC = () => {
                                 <span className="font-mono font-medium truncate max-w-[160px]">
                                   {compiledStep?.title || nid}
                                 </span>
+                                {rt?.matchedTeammateName && (
+                                  <span className="text-[10px] font-mono text-[#5CE0D2] truncate max-w-[110px]">
+                                    · @{rt.matchedTeammateName}
+                                  </span>
+                                )}
                                 {compiledStep?.requiresReviewGate && (
                                   <span className="text-[10px] font-mono text-[#FCD34D]">
                                     · {t.agentMap.reviewGateBadge}

@@ -34,8 +34,18 @@ test(
     });
     try {
       const win = await electronApp.firstWindow();
+      await win.waitForLoadState('domcontentloaded');
+      await win.waitForFunction(
+        () =>
+          typeof document.title === 'string' &&
+          document.title.trim().length > 0 &&
+          Boolean(window.aplDesktop) &&
+          document.readyState !== 'loading',
+        undefined,
+        { timeout: 15000 }
+      );
       const title = await win.title();
-      assert.ok(title.length > 0);
+      assert.ok(title.trim().length > 0, `Expected non-empty Electron window title, got: ${JSON.stringify(title)}`);
 
       const hasRequire = await win.evaluate(() => typeof window.require !== 'undefined');
       assert.equal(hasRequire, false);
@@ -81,9 +91,12 @@ test(
       assert.equal(details.ultraCodeActive, true);
     } finally {
       await electronApp.close();
-      // Give child cleanup a short moment and verify bridge.lock is released
-      await new Promise((r) => setTimeout(r, 400));
-      assert.equal(fs.existsSync(path.join(tempUserData, 'bridge.lock')), false);
+      const lockPath = path.join(tempUserData, 'bridge.lock');
+      const deadline = Date.now() + 2500;
+      while (fs.existsSync(lockPath) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(fs.existsSync(lockPath), false, 'bridge.lock must be removed after Electron closes');
       fs.rmSync(tempUserData, { recursive: true, force: true });
     }
   }

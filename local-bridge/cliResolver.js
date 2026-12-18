@@ -384,6 +384,100 @@ function terminateProcessTree(child, platform = process.platform) {
   if (typeof timer.unref === 'function') timer.unref();
 }
 
+function destroyChildStreams(child) {
+  for (const stream of [child?.stdin, child?.stdout, child?.stderr]) {
+    if (!stream) continue;
+    try {
+      if (typeof stream.end === 'function' && stream.writable && !stream.writableEnded) {
+        stream.end();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof stream.destroy === 'function' && !stream.destroyed) {
+        stream.destroy();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function terminateProcessTreeAsync(child, platform = process.platform, timeoutMs = 4000) {
+  if (!child || typeof child.pid !== 'number') {
+    destroyChildStreams(child);
+    return Promise.resolve();
+  }
+  const alreadyClosed =
+    child.exitCode !== null || child.signalCode !== null;
+  if (alreadyClosed) {
+    destroyChildStreams(child);
+    return Promise.resolve();
+  }
+
+  const pid = child.pid;
+  return new Promise((resolve) => {
+    let settled = false;
+    let killEscalationTimer = null;
+    let finishTimer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      if (finishTimer) clearTimeout(finishTimer);
+      destroyChildStreams(child);
+      resolve();
+    };
+
+    child.once('close', finish);
+    child.once('exit', () => {
+      setImmediate(finish);
+    });
+
+    finishTimer = setTimeout(finish, Math.max(500, timeoutMs));
+    if (typeof finishTimer.unref === 'function') finishTimer.unref();
+
+    if (platform === 'win32') {
+      try {
+        execFile(
+          'taskkill',
+          ['/PID', String(pid), '/T', '/F'],
+          { shell: false, windowsHide: true, timeout: Math.max(1000, timeoutMs) },
+          () => {
+            // Wait for close/exit or finishTimer
+          }
+        );
+      } catch {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+
+    killEscalationTimer = setTimeout(() => {
+      if (settled) return;
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        finish();
+      }
+    }, 900);
+    if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
+  });
+}
+
 module.exports = {
   resolveClaudeCli,
   parseNpmCmdShim,
@@ -393,4 +487,5 @@ module.exports = {
   execResolvedCli,
   spawnResolvedCli,
   terminateProcessTree,
+  terminateProcessTreeAsync,
 };

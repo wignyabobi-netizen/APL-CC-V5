@@ -106,16 +106,22 @@ import {
   snapToGrid,
 } from '../utils/agentGraph';
 import {
-  applyWorkflowStepFailure,
+  applyCoordinatorNdjsonDelta,
+  applyCoordinatorPermissionState,
+  applyCoordinatorPtyOutput,
+  applyCoordinatorSessionCompleted,
+  applyCoordinatorSessionError,
+  applyCoordinatorSessionStopped,
+  applyCoordinatorTeammateEvent,
   approveWorkflowReviewGate,
-  buildStepExecutionPrompt,
+  buildCoordinatorGateApprovalPrompt,
+  buildCoordinatorRetryPrompt,
+  buildCoordinatorWorkflowPrompt,
   compileWorkflowExecutionPlan,
-  computeWorkflowRunStatus,
   createInitialWorkflowRunState,
-  evaluateReadyWorkflowSteps,
+  initializeCoordinatorRunSteps,
   rejectWorkflowReviewGate,
   retryFailedWorkflowStepState,
-  sanitizeWorkflowRunConversationId,
 } from '../utils/workflowEngine';
 import {
   computeConversationRemoval,
@@ -659,11 +665,6 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const [workflowRuns, setWorkflowRuns] = useState<Record<string, WorkflowRunState>>({});
   const workflowRunsRef = useRef<Record<string, WorkflowRunState>>({});
   workflowRunsRef.current = workflowRuns;
-  const workflowStepEsRef = useRef<Map<string, EventSource>>(new Map());
-  const workflowStepAttemptsRef = useRef<Map<string, number>>(new Map());
-  const launchWorkflowStepRef = useRef<
-    ((sessionId: string, run: WorkflowRunState, nodeId: string) => Promise<void>) | null
-  >(null);
   const agentMapUndoStackRef = useRef(agentMapUndoStack);
   agentMapUndoStackRef.current = agentMapUndoStack;
   const agentMapRedoStackRef = useRef(agentMapRedoStack);
@@ -3621,6 +3622,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
+  const commitWorkflowState = useCallback(
+    (sessionId: string, updater: (prev: WorkflowRunState) => WorkflowRunState): WorkflowRunState | null => {
+      const current = workflowRunsRef.current[sessionId];
+      if (!current) return null;
+      const next = updater(current);
+      workflowRunsRef.current = { ...workflowRunsRef.current, [sessionId]: next };
+      setWorkflowRuns((prev) => ({ ...prev, [sessionId]: next }));
+      return next;
+    },
+    []
+  );
+
   const createSessionSseHandler = useCallback(
     (params: {
       convId: string;
@@ -3754,6 +3767,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                 runtimeStatus: nextStatus,
               };
             });
+            if (workflowRunsRef.current[convId]) {
+              commitWorkflowState(convId, (prev) => {
+                let next = applyCoordinatorNdjsonDelta(prev, delta);
+                if (delta.permissionRequest) {
+                  next = applyCoordinatorPermissionState(next, delta.permissionRequest);
+                }
+                return next;
+              });
+            }
           } else if (payload.type === 'claude:stdout' && payload.text) {
             updateConversation(convId, (c) => ({
               ...c,
@@ -3793,6 +3815,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                   messages: nextMessages,
                 };
               });
+              if (workflowRunsRef.current[convId]) {
+                commitWorkflowState(convId, (prev) => applyCoordinatorPtyOutput(prev, chunkText));
+              }
             }
           } else if (payload.type === 'claude:teammate') {
             const tm = (payload as { teammate?: RuntimeTeammateTrace }).teammate;
@@ -3812,6 +3837,24 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                   currentStage: `${tm.name}: ${tm.task || tm.status}`,
                 };
               });
+              if (workflowRunsRef.current[convId]) {
+                let pausedGateTitle: string | null = null;
+                const updatedWf = commitWorkflowState(convId, (prev) => {
+                  const res = applyCoordinatorTeammateEvent(prev, tm, ts);
+                  if (res.newlyPausedGateIds.length > 0) {
+                    pausedGateTitle =
+                      res.nextState.plan.stepById[res.newlyPausedGateIds[0]]?.title ||
+                      res.newlyPausedGateIds[0];
+                  }
+                  return res.nextState;
+                });
+                if (pausedGateTitle) {
+                  showToast(`${dict.agentMap.workflowStepAwaitingReview}: ${pausedGateTitle}`, 'info');
+                }
+                if (updatedWf?.status === 'completed') {
+                  showToast(dict.runtime.workflowCompletedToast, 'success');
+                }
+              }
             }
           } else if (payload.type === 'claude:interactive_permission') {
             const permReq = (
@@ -3824,6 +3867,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                 pendingPermission: permReq,
                 currentStage: permReq.description || c.currentStage,
               }));
+              if (workflowRunsRef.current[convId]) {
+                commitWorkflowState(convId, (prev) =>
+                  applyCoordinatorPermissionState(prev, permReq)
+                );
+              }
             }
           } else if (payload.type === 'session:permission_resolved') {
             updateConversation(convId, (c) => ({
@@ -3834,6 +3882,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                 ? dict.runtime.stagePermApproved
                 : dict.runtime.stagePermDenied,
             }));
+            if (workflowRunsRef.current[convId]) {
+              commitWorkflowState(convId, (prev) =>
+                applyCoordinatorPermissionState(prev, null)
+              );
+            }
           } else if (payload.type === 'session:stopped') {
             updateConversation(convId, (c) => ({
               ...c,
@@ -3843,6 +3896,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
               currentStage: dict.runtime.stageStoppedByUser,
               updatedAt: ts.slice(0, 5),
             }));
+            if (workflowRunsRef.current[convId]) {
+              commitWorkflowState(convId, (prev) => applyCoordinatorSessionStopped(prev));
+            }
             es.close();
             if (eventSourcesRef.current.get(convId) === es) {
               eventSourcesRef.current.delete(convId);
@@ -3870,6 +3926,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                   : m
               ),
             }));
+            if (workflowRunsRef.current[convId]) {
+              commitWorkflowState(convId, (prev) =>
+                applyCoordinatorSessionError(prev, payload.message || dict.common.failed)
+              );
+            }
             es.close();
             if (eventSourcesRef.current.get(convId) === es) {
               eventSourcesRef.current.delete(convId);
@@ -3902,6 +3963,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
                 };
               }),
             }));
+            if (workflowRunsRef.current[convId]) {
+              const finishedWf = commitWorkflowState(convId, (prev) =>
+                applyCoordinatorSessionCompleted(prev, payload.exitCode)
+              );
+              if (finishedWf?.status === 'completed') {
+                showToast(dict.runtime.workflowCompletedToast, 'success');
+              }
+            }
             es.close();
             if (eventSourcesRef.current.get(convId) === es) {
               eventSourcesRef.current.delete(convId);
@@ -3912,7 +3981,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       };
     },
-    [updateConversation]
+    [commitWorkflowState, showToast, updateConversation]
   );
 
   const openAuthenticatedEventSource = useCallback(
@@ -4890,7 +4959,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   // =========================================================================
-  // AGENT MAP WORKFLOW EXECUTION ENGINE (SEQUENTIAL, PARALLEL, HANDOFF, GATE)
+  // UNIFIED MAIN CLAUDE COORDINATOR + NATIVE AGENT TEAMS WORKFLOW EXECUTION
   // =========================================================================
   const compileSessionWorkflow = useCallback(
     (sessionId: string): WorkflowExecutionPlan => {
@@ -4910,321 +4979,18 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
-  const commitWorkflowState = useCallback(
-    (sessionId: string, updater: (prev: WorkflowRunState) => WorkflowRunState): WorkflowRunState | null => {
-      const current = workflowRunsRef.current[sessionId];
-      if (!current) return null;
-      const next = updater(current);
-      workflowRunsRef.current = { ...workflowRunsRef.current, [sessionId]: next };
-      setWorkflowRuns((prev) => ({ ...prev, [sessionId]: next }));
-      return next;
-    },
-    []
-  );
-
-  const advanceWorkflowWaves = useCallback(
-    async (sessionId: string) => {
-      const run = workflowRunsRef.current[sessionId];
-      if (!run || run.status === 'stopped') return;
-
-      const evalRes = evaluateReadyWorkflowSteps(run);
-      let updatedRun = run;
-      if (evalRes.toPauseForReview.length > 0) {
-        const nextSteps = { ...updatedRun.steps };
-        for (const gateNodeId of evalRes.toPauseForReview) {
-          const existing = nextSteps[gateNodeId];
-          if (existing && existing.status === 'pending') {
-            nextSteps[gateNodeId] = {
-              ...existing,
-              status: 'awaiting-review',
-              stageLabel: tRef.current.agentMap.workflowStepAwaitingReview,
-            };
-          }
-        }
-        updatedRun = commitWorkflowState(sessionId, (prev) => ({
-          ...prev,
-          status: computeWorkflowRunStatus({ ...prev, steps: nextSteps }),
-          steps: nextSteps,
-        })) || updatedRun;
-      }
-
-      if (evalRes.toLaunch.length > 0 && launchWorkflowStepRef.current) {
-        await Promise.all(
-          evalRes.toLaunch.map((stepId) => launchWorkflowStepRef.current!(sessionId, updatedRun, stepId))
-        );
-      }
-
-      const finalCheck = workflowRunsRef.current[sessionId];
-      if (finalCheck) {
-        const nextStatus = computeWorkflowRunStatus(finalCheck);
-        if (nextStatus !== finalCheck.status) {
-          commitWorkflowState(sessionId, (prev) => ({
-            ...prev,
-            status: nextStatus,
-            completedAt:
-              nextStatus === 'completed' || nextStatus === 'failed'
-                ? prev.completedAt || new Date().toISOString()
-                : null,
-          }));
-          if (nextStatus === 'completed') {
-            showToast(tRef.current.runtime.workflowCompletedToast, 'success');
-          }
-        }
-      }
-    },
-    [commitWorkflowState, showToast]
-  );
-
-  const launchWorkflowStep = useCallback(
-    async (sessionId: string, currentRunSnapshot: WorkflowRunState, nodeId: string) => {
-      const step = currentRunSnapshot.plan.stepById[nodeId];
-      if (!step) return;
-      const attemptKey = `${currentRunSnapshot.runId}:${nodeId}`;
-      const attempt = (workflowStepAttemptsRef.current.get(attemptKey) || 0) + 1;
-      workflowStepAttemptsRef.current.set(attemptKey, attempt);
-      const stepRunId = sanitizeWorkflowRunConversationId(currentRunSnapshot.runId, nodeId, attempt);
-
+  const deliverCoordinatorPrompt = useCallback(
+    async (sessionId: string, prompt: string): Promise<{ ok: boolean; error?: string }> => {
       const sess = conversationsRef.current.find((c) => c.id === sessionId);
-      const wsGraph = buildSessionWorkspaceGraph({
-        doc: agentMapDocRef.current,
-        session: sess,
-        customAgents: customAgentsRef.current,
-      });
-
-      const prompt = buildStepExecutionPrompt({
-        runState: currentRunSnapshot,
-        step,
-        connections: wsGraph.connections,
-        customAgents: customAgentsRef.current,
-      });
-
-      const opened = await openAuthenticatedEventSource(stepRunId);
-      if ('error' in opened) {
-        const failed = applyWorkflowStepFailure(
-          workflowRunsRef.current[sessionId] || currentRunSnapshot,
-          nodeId,
-          opened.error
-        );
-        commitWorkflowState(sessionId, () => failed);
-        showToast(
-          tf(tRef.current.runtime.workflowFailedToast, { step: step.title }),
-          'error'
-        );
-        void advanceWorkflowWaves(sessionId);
-        return;
+      if (sess?.ptyActive) {
+        const sent = await sendInteractiveInput(sessionId, prompt, true);
+        if (sent) return { ok: true };
+        return { ok: false, error: tRef.current.runtime.bridgeDisconnectedShort };
       }
-
-      const es = opened.es;
-      const prevStepEs = workflowStepEsRef.current.get(stepRunId);
-      if (prevStepEs) prevStepEs.close();
-      workflowStepEsRef.current.set(stepRunId, es);
-
-      let partialSeen = false;
-      const buffered: MessageEvent[] = [];
-      es.onmessage = (ev) => buffered.push(ev);
-
-      commitWorkflowState(sessionId, (prev) => ({
-        ...prev,
-        status: 'running',
-        steps: {
-          ...prev.steps,
-          [nodeId]: {
-            ...prev.steps[nodeId],
-            runConversationId: stepRunId,
-            status: 'running',
-            stageLabel: step.agentName
-              ? tf(tRef.current.runtime.stageRunningWithAgent, { agent: step.agentName })
-              : tRef.current.runtime.stageRunningNative,
-            startedAt: new Date().toISOString(),
-            completedAt: null,
-            errorText: null,
-          },
-        },
-      }));
-
-      try {
-        const res = await bridgeFetch('/session/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(15_000),
-          body: JSON.stringify({
-            conversationId: stepRunId,
-            prompt,
-            cwd: effectiveWorkspacePath !== '.' ? effectiveWorkspacePath : undefined,
-            permissionMode: settings.permissionPolicy,
-            effortLevel: settings.effortLevel,
-            model: settings.primaryModel,
-            bareMode: settings.bareMode,
-            agentName: step.agentName || undefined,
-            providerUrl:
-              providerCompatibility === 'compatible' ? settings.freeLlmApiUrl : undefined,
-            providerApiKey:
-              providerCompatibility === 'compatible' ? settings.freeLlmApiKey : undefined,
-            providerCompatible: providerCompatibility === 'compatible',
-          }),
-        });
-
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          const errText =
-            errBody.error || tf(tRef.current.runtime.bridgeRejectedSession, { status: res.status });
-          es.close();
-          workflowStepEsRef.current.delete(stepRunId);
-          commitWorkflowState(sessionId, (prev) => applyWorkflowStepFailure(prev, nodeId, errText));
-          void advanceWorkflowWaves(sessionId);
-          return;
-        }
-      } catch (err) {
-        es.close();
-        workflowStepEsRef.current.delete(stepRunId);
-        const msg = err instanceof Error ? err.message : tRef.current.common.failed;
-        commitWorkflowState(sessionId, (prev) => applyWorkflowStepFailure(prev, nodeId, msg));
-        void advanceWorkflowWaves(sessionId);
-        return;
-      }
-
-      const handleStepEvent = (ev: MessageEvent) => {
-        try {
-          const payload = JSON.parse(ev.data) as {
-            type: string;
-            event?: Record<string, unknown>;
-            text?: string;
-            message?: string;
-            exitCode?: number | null;
-            allow?: boolean;
-          };
-          const ts = new Date().toTimeString().slice(0, 8);
-          if (payload.type === 'claude:event' && payload.event) {
-            const delta = parseClaudeNdjsonEvent(payload.event, ts);
-            if (delta.partialTextDeltas.length > 0) partialSeen = true;
-            commitWorkflowState(sessionId, (prev) => {
-              const s = prev.steps[nodeId];
-              if (!s) return prev;
-              let nextOutput = s.outputText;
-              if (delta.partialTextDeltas.length > 0) {
-                nextOutput = `${s.outputText}${delta.partialTextDeltas.join('')}`;
-              } else if (!partialSeen && delta.assistantTextChunks.length > 0) {
-                nextOutput = `${s.outputText}${s.outputText ? '\n' : ''}${delta.assistantTextChunks.join('\n')}`;
-              } else if (!s.outputText && delta.resultText) {
-                nextOutput = delta.resultText;
-              }
-              const addedFiles = delta.fileChanges.map((f) => f.filePath);
-              const nextFiles = Array.from(new Set([...s.modifiedFiles, ...addedFiles]));
-              return {
-                ...prev,
-                steps: {
-                  ...prev.steps,
-                  [nodeId]: {
-                    ...s,
-                    outputText: nextOutput,
-                    stageLabel: delta.stageLabel || s.stageLabel,
-                    toolCount: s.toolCount + delta.toolStarts.length,
-                    fileChangesCount: s.fileChangesCount + delta.fileChanges.length,
-                    modifiedFiles: nextFiles,
-                    pendingPermission: delta.permissionRequest || s.pendingPermission,
-                    status: delta.permissionRequest ? 'awaiting-permission' : s.status,
-                  },
-                },
-              };
-            });
-          } else if (payload.type === 'session:permission_resolved') {
-            commitWorkflowState(sessionId, (prev) => ({
-              ...prev,
-              steps: {
-                ...prev.steps,
-                [nodeId]: {
-                  ...prev.steps[nodeId],
-                  status: 'running',
-                  pendingPermission: null,
-                },
-              },
-            }));
-          } else if (payload.type === 'session:stopped') {
-            es.close();
-            workflowStepEsRef.current.delete(stepRunId);
-            commitWorkflowState(sessionId, (prev) => ({
-              ...prev,
-              steps: {
-                ...prev.steps,
-                [nodeId]: {
-                  ...prev.steps[nodeId],
-                  status: 'stopped',
-                  pendingPermission: null,
-                  completedAt: new Date().toISOString(),
-                },
-              },
-            }));
-          } else if (payload.type === 'session:error') {
-            es.close();
-            workflowStepEsRef.current.delete(stepRunId);
-            const errMsg = payload.message || tRef.current.common.failed;
-            commitWorkflowState(sessionId, (prev) => applyWorkflowStepFailure(prev, nodeId, errMsg));
-            showToast(tf(tRef.current.runtime.workflowFailedToast, { step: step.title }), 'error');
-            void advanceWorkflowWaves(sessionId);
-          } else if (payload.type === 'session:completed') {
-            es.close();
-            workflowStepEsRef.current.delete(stepRunId);
-            const failed = Boolean(payload.exitCode && payload.exitCode !== 0);
-            if (failed) {
-              const errMsg = tf(tRef.current.runtime.runExitedWithCode, {
-                code: payload.exitCode || 1,
-              });
-              commitWorkflowState(sessionId, (prev) => applyWorkflowStepFailure(prev, nodeId, errMsg));
-              showToast(tf(tRef.current.runtime.workflowFailedToast, { step: step.title }), 'error');
-            } else {
-              commitWorkflowState(sessionId, (prev) => {
-                const nextSteps = {
-                  ...prev.steps,
-                  [nodeId]: {
-                    ...prev.steps[nodeId],
-                    status: 'completed' as const,
-                    pendingPermission: null,
-                    completedAt: new Date().toISOString(),
-                    stageLabel: tRef.current.agentMap.workflowStepCompleted,
-                  },
-                };
-                const nextStatus = computeWorkflowRunStatus({ ...prev, steps: nextSteps });
-                return {
-                  ...prev,
-                  status: nextStatus,
-                  completedAt: nextStatus === 'completed' ? new Date().toISOString() : null,
-                  steps: nextSteps,
-                };
-              });
-              updateConversation(sessionId, (c) => ({
-                ...c,
-                currentStage: `${step.title}: ${tRef.current.agentMap.workflowStepCompleted}`,
-              }));
-            }
-            void advanceWorkflowWaves(sessionId);
-          }
-        } catch {
-          // Ignore malformed SSE frames
-        }
-      };
-
-      es.onmessage = handleStepEvent;
-      for (const b of buffered) handleStepEvent(b);
+      return startInteractiveAgentTeamsSession(sessionId, prompt);
     },
-    [
-      advanceWorkflowWaves,
-      bridgeFetch,
-      commitWorkflowState,
-      effectiveWorkspacePath,
-      openAuthenticatedEventSource,
-      providerCompatibility,
-      settings.bareMode,
-      settings.effortLevel,
-      settings.freeLlmApiKey,
-      settings.freeLlmApiUrl,
-      settings.permissionPolicy,
-      settings.primaryModel,
-      showToast,
-      tf,
-      updateConversation,
-    ]
+    [sendInteractiveInput, startInteractiveAgentTeamsSession]
   );
-  launchWorkflowStepRef.current = launchWorkflowStep;
 
   const startWorkflowRun = useCallback(
     async (sessionId: string, rootGoal = ''): Promise<{ ok: boolean; error?: string }> => {
@@ -5237,6 +5003,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, error: errText };
       }
 
+      if (!bridgeCapabilities?.agentTeamsSupported) {
+        const reason =
+          bridgeCapabilities?.agentTeamsReason ||
+          'Sesi interaktif Agent Teams native belum tersedia di host ini.';
+        showToast(tf(t.agentMap.agentTeamsUnavailable, { reason }), 'warning');
+        return { ok: false, error: reason };
+      }
+
       const plan = compileSessionWorkflow(sessionId);
       if (!plan.ok) {
         const err = plan.error || t.agentMap.workflowEmptyPlan;
@@ -5244,14 +5018,30 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, error: err };
       }
 
+      const sess = conversationsRef.current.find((c) => c.id === sessionId);
+      const wsGraph = buildSessionWorkspaceGraph({
+        doc: agentMapDocRef.current,
+        session: sess,
+        customAgents: customAgentsRef.current,
+      });
+
       const runId = `wfr-${Date.now().toString(36)}`;
-      const initialRun = createInitialWorkflowRunState({
+      const baseRun = createInitialWorkflowRunState({
         runId,
         plan,
         rootGoal: rootGoal.trim(),
+        coordinatorConversationId: sessionId,
       });
-      workflowRunsRef.current = { ...workflowRunsRef.current, [sessionId]: initialRun };
-      setWorkflowRuns((prev) => ({ ...prev, [sessionId]: initialRun }));
+      const initializedRun = initializeCoordinatorRunSteps(baseRun);
+      workflowRunsRef.current = { ...workflowRunsRef.current, [sessionId]: initializedRun };
+      setWorkflowRuns((prev) => ({ ...prev, [sessionId]: initializedRun }));
+
+      const coordinatorPrompt = buildCoordinatorWorkflowPrompt({
+        plan,
+        rootGoal: rootGoal.trim(),
+        connections: wsGraph.connections,
+        customAgents: customAgentsRef.current,
+      });
 
       showToast(
         tf(t.runtime.workflowStartedToast, {
@@ -5261,15 +5051,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         'info'
       );
 
-      await advanceWorkflowWaves(sessionId);
+      const dispatchRes = await deliverCoordinatorPrompt(sessionId, coordinatorPrompt);
+      if (!dispatchRes.ok) {
+        const errMsg = dispatchRes.error || t.common.failed;
+        commitWorkflowState(sessionId, (prev) =>
+          applyCoordinatorSessionError(prev, errMsg)
+        );
+        return { ok: false, error: errMsg };
+      }
+
       return { ok: true };
     },
     [
-      advanceWorkflowWaves,
+      bridgeCapabilities,
       bridgeStatus,
       claudeCliAvailable,
       claudeCliError,
+      commitWorkflowState,
       compileSessionWorkflow,
+      deliverCoordinatorPrompt,
       settings.localBridgeUrl,
       showToast,
       t,
@@ -5279,68 +5079,106 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const approveWorkflowGate = useCallback(
     async (sessionId: string, nodeId: string) => {
-      commitWorkflowState(sessionId, (prev) => approveWorkflowReviewGate(prev, nodeId));
-      await advanceWorkflowWaves(sessionId);
+      const updated = commitWorkflowState(sessionId, (prev) => {
+        const approved = approveWorkflowReviewGate(prev, nodeId);
+        const step = approved.steps[nodeId];
+        if (!step || step.status !== 'pending') return approved;
+        return {
+          ...approved,
+          status: 'running',
+          steps: {
+            ...approved.steps,
+            [nodeId]: {
+              ...step,
+              status: 'running',
+              startedAt: step.startedAt || new Date().toISOString(),
+              stageLabel: 'Review approved · resuming via Coordinator',
+            },
+          },
+        };
+      });
+      if (!updated) return;
+      const compiledStep = updated.plan.stepById[nodeId];
+      if (!compiledStep) return;
+      const prompt = buildCoordinatorGateApprovalPrompt({
+        runState: updated,
+        step: compiledStep,
+      });
+      const res = await deliverCoordinatorPrompt(sessionId, prompt);
+      if (!res.ok) {
+        commitWorkflowState(sessionId, (prev) =>
+          applyCoordinatorSessionError(prev, res.error || tRef.current.common.failed)
+        );
+      }
     },
-    [advanceWorkflowWaves, commitWorkflowState]
+    [commitWorkflowState, deliverCoordinatorPrompt]
   );
 
   const rejectWorkflowGate = useCallback(
     (sessionId: string, nodeId: string) => {
-      commitWorkflowState(sessionId, (prev) => rejectWorkflowReviewGate(prev, nodeId));
+      const updated = commitWorkflowState(sessionId, (prev) =>
+        rejectWorkflowReviewGate(prev, nodeId)
+      );
+      const sess = conversationsRef.current.find((c) => c.id === sessionId);
+      if (updated && sess?.ptyActive) {
+        const stepTitle = updated.plan.stepById[nodeId]?.title || nodeId;
+        void sendInteractiveInput(
+          sessionId,
+          `[REVIEW GATE REJECTED] The user rejected "${stepTitle}" (nodeId=${nodeId}). Halt downstream branch steps and wait.`,
+          true
+        );
+      }
     },
-    [commitWorkflowState]
+    [commitWorkflowState, sendInteractiveInput]
   );
 
   const retryWorkflowStep = useCallback(
     async (sessionId: string, nodeId: string) => {
-      commitWorkflowState(sessionId, (prev) => retryFailedWorkflowStepState(prev, nodeId));
-      await advanceWorkflowWaves(sessionId);
+      const updated = commitWorkflowState(sessionId, (prev) => {
+        const retried = retryFailedWorkflowStepState(prev, nodeId);
+        const st = retried.steps[nodeId];
+        if (!st || st.status !== 'pending') return retried;
+        return {
+          ...retried,
+          status: 'running',
+          steps: {
+            ...retried.steps,
+            [nodeId]: {
+              ...st,
+              status: 'running',
+              startedAt: new Date().toISOString(),
+              stageLabel: 'Retrying step via Main Claude Coordinator',
+            },
+          },
+        };
+      });
+      if (!updated) return;
+      const compiledStep = updated.plan.stepById[nodeId];
+      if (!compiledStep) return;
+      const prompt = buildCoordinatorRetryPrompt({ step: compiledStep });
+      const res = await deliverCoordinatorPrompt(sessionId, prompt);
+      if (!res.ok) {
+        commitWorkflowState(sessionId, (prev) =>
+          applyCoordinatorSessionError(prev, res.error || tRef.current.common.failed)
+        );
+      }
     },
-    [advanceWorkflowWaves, commitWorkflowState]
+    [commitWorkflowState, deliverCoordinatorPrompt]
   );
 
   const stopWorkflowRun = useCallback(
     async (sessionId: string) => {
       const run = workflowRunsRef.current[sessionId];
       if (!run) return;
-      const activeSteps = Object.values(run.steps).filter(
-        (s) => (s.status === 'running' || s.status === 'awaiting-permission') && s.runConversationId
-      );
-      await Promise.all(
-        activeSteps.map(async (s) => {
-          const rid = s.runConversationId!;
-          const es = workflowStepEsRef.current.get(rid);
-          if (es) {
-            es.close();
-            workflowStepEsRef.current.delete(rid);
-          }
-          try {
-            await bridgeFetch(`/session/${encodeURIComponent(rid)}/stop`, { method: 'POST' });
-          } catch {
-            // ignore
-          }
-        })
-      );
-      commitWorkflowState(sessionId, (prev) => {
-        const nextSteps = { ...prev.steps };
-        for (const [nid, st] of Object.entries(nextSteps)) {
-          if (st.status === 'running' || st.status === 'pending' || st.status === 'awaiting-review' || st.status === 'awaiting-permission') {
-            nextSteps[nid] = {
-              ...st,
-              status: 'stopped',
-              pendingPermission: null,
-              completedAt: new Date().toISOString(),
-            };
-          }
-        }
-        return {
-          ...prev,
-          status: 'stopped',
-          completedAt: new Date().toISOString(),
-          steps: nextSteps,
-        };
-      });
+      const coordinatorId = run.coordinatorConversationId || sessionId;
+      try {
+        await bridgeFetch(`/session/${encodeURIComponent(coordinatorId)}/stop`, {
+          method: 'POST',
+        });
+      } catch {
+        // ignore if already exited
+      }
+      commitWorkflowState(sessionId, (prev) => applyCoordinatorSessionStopped(prev));
       showToast(t.runtime.workflowStoppedToast, 'info');
     },
     [bridgeFetch, commitWorkflowState, showToast, t]
@@ -5349,35 +5187,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const respondToWorkflowStepPermission = useCallback(
     async (sessionId: string, nodeId: string, requestId: string, allow: boolean) => {
       const run = workflowRunsRef.current[sessionId];
-      const stepState = run?.steps[nodeId];
-      if (!stepState?.runConversationId) return;
-      try {
-        const res = await bridgeFetch(
-          `/session/${encodeURIComponent(stepState.runConversationId)}/permission`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ requestId, allow }),
-          }
-        );
-        if (res.ok) {
-          commitWorkflowState(sessionId, (prev) => ({
-            ...prev,
-            steps: {
-              ...prev.steps,
-              [nodeId]: {
-                ...prev.steps[nodeId],
-                status: 'running',
-                pendingPermission: null,
-              },
+      const coordinatorId = run?.coordinatorConversationId || sessionId;
+      await respondToPermission(coordinatorId, requestId, allow);
+      commitWorkflowState(sessionId, (prev) => {
+        const st = prev.steps[nodeId];
+        if (!st) return prev;
+        return {
+          ...prev,
+          steps: {
+            ...prev.steps,
+            [nodeId]: {
+              ...st,
+              status: 'running',
+              pendingPermission: null,
             },
-          }));
-        }
-      } catch {
-        showToast(t.runtime.permissionSendFailed, 'error');
-      }
+          },
+        };
+      });
     },
-    [bridgeFetch, commitWorkflowState, showToast, t]
+    [commitWorkflowState, respondToPermission]
   );
 
   const requestConfirmation = useCallback((req: ConfirmDialogRequest) => {

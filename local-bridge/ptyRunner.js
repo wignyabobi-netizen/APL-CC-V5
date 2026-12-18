@@ -1,72 +1,170 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
-const { buildSpawnSpec, sanitizeChildEnv, terminateProcessTree } = require('./cliResolver');
+const {
+  buildSpawnSpec,
+  sanitizeChildEnv,
+  terminateProcessTree,
+  terminateProcessTreeAsync,
+} = require('./cliResolver');
 
 let cachedPtyProbe = null;
 
-function inspectPtySupport(platform = process.platform) {
-  if (cachedPtyProbe && cachedPtyProbe.platform === platform) {
+function resetPtySupportCache() {
+  cachedPtyProbe = null;
+}
+
+function findWindowsPowerShell({
+  existsFn = fs.existsSync,
+  env = process.env,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  const candidates = [];
+  const sysRoot = env.SystemRoot || env.windir || 'C:\\Windows';
+  candidates.push(
+    path.win32.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  );
+
+  const pathEnv = env.PATH || env.Path || '';
+  for (const dir of pathEnv.split(';').map((s) => s.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean)) {
+    candidates.push(path.win32.join(dir, 'powershell.exe'));
+    candidates.push(path.win32.join(dir, 'pwsh.exe'));
+  }
+
+  const tried = new Set();
+  for (const bin of candidates) {
+    if (!bin || tried.has(bin)) continue;
+    tried.add(bin);
+    let exists = false;
+    try {
+      exists = Boolean(existsFn(bin));
+    } catch {
+      exists = false;
+    }
+    if (!exists) continue;
+    try {
+      const out = execFileSyncFn(
+        bin,
+        ['-NoProfile', '-NonInteractive', '-Command', 'Write-Output $PSVersionTable.PSVersion.Major'],
+        {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 3000,
+          shell: false,
+          windowsHide: true,
+        }
+      );
+      if (String(out || '').trim()) {
+        return { found: true, bin };
+      }
+    } catch {
+      // Try next PowerShell candidate
+    }
+  }
+  return { found: false, bin: null };
+}
+
+function inspectPtySupport(platform = process.platform, deps = {}) {
+  const hasCustomDeps = Boolean(deps && Object.keys(deps).length > 0);
+  if (!hasCustomDeps && cachedPtyProbe && cachedPtyProbe.platform === platform) {
     return cachedPtyProbe;
   }
 
+  const existsFn = deps.existsFn || fs.existsSync;
+  const execFileSyncFn = deps.execFileSyncFn || execFileSync;
+  const osReleaseFn = deps.osReleaseFn || os.release;
+  const env = deps.env || process.env;
+
+  const commitProbe = (probe) => {
+    if (!hasCustomDeps) {
+      cachedPtyProbe = probe;
+    }
+    return probe;
+  };
+
   if (platform === 'win32') {
-    const psExe = path.join(
-      process.env.SystemRoot || 'C:\\Windows',
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe'
-    );
     const helperPath = path.join(__dirname, 'conpty-win.ps1');
-    const supported = fs.existsSync(helperPath) && (fs.existsSync(psExe) || true);
-    cachedPtyProbe = {
+    if (!existsFn(helperPath)) {
+      return commitProbe({
+        platform,
+        supported: false,
+        backend: null,
+        powershellBin: null,
+        reason: 'Helper ConPTY Windows (conpty-win.ps1) tidak ditemukan.',
+      });
+    }
+
+    // Require Windows 10 1809+ (build 17763) for CreatePseudoConsole when running Win32 check
+    const rel = typeof osReleaseFn === 'function' ? String(osReleaseFn() || '') : '';
+    const buildMatch = rel.match(/^\d+\.\d+\.(\d+)/);
+    if (process.platform === 'win32' || typeof deps.osReleaseFn === 'function') {
+      if (buildMatch && Number(buildMatch[1]) < 17763) {
+        return commitProbe({
+          platform,
+          supported: false,
+          backend: null,
+          powershellBin: null,
+          reason: `Windows build ${buildMatch[1]} belum mendukung ConPTY (butuh Windows 10 build >= 17763).`,
+        });
+      }
+    }
+
+    const psCheck = findWindowsPowerShell({ existsFn, env, execFileSyncFn });
+    if (!psCheck.found || !psCheck.bin) {
+      return commitProbe({
+        platform,
+        supported: false,
+        backend: null,
+        powershellBin: null,
+        reason: 'PowerShell untuk ConPTY Windows tidak ditemukan atau gagal dijalankan.',
+      });
+    }
+
+    return commitProbe({
       platform,
-      supported,
-      backend: supported ? 'conpty-win' : null,
-      reason: supported ? null : 'Helper ConPTY Windows tidak ditemukan.',
-    };
-    return cachedPtyProbe;
+      supported: true,
+      backend: 'conpty-win',
+      powershellBin: psCheck.bin,
+      reason: null,
+    });
   }
 
   const helperPath = path.join(__dirname, 'pty-posix.py');
-  if (!fs.existsSync(helperPath)) {
-    cachedPtyProbe = {
+  if (!existsFn(helperPath)) {
+    return commitProbe({
       platform,
       supported: false,
       backend: null,
       reason: 'Helper PTY POSIX tidak ditemukan.',
-    };
-    return cachedPtyProbe;
+    });
   }
 
   for (const pyBin of ['python3', 'python']) {
     try {
-      execFileSync(pyBin, ['-c', 'import pty, termios, fcntl; print("ok")'], {
+      execFileSyncFn(pyBin, ['-c', 'import pty, termios, fcntl; print("ok")'], {
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 2000,
         shell: false,
       });
-      cachedPtyProbe = {
+      return commitProbe({
         platform,
         supported: true,
         backend: 'posix-pty',
         pythonBin: pyBin,
         reason: null,
-      };
-      return cachedPtyProbe;
+      });
     } catch {
       // Try next binary
     }
   }
 
-  cachedPtyProbe = {
+  return commitProbe({
     platform,
     supported: false,
     backend: null,
     reason: 'Python 3 dengan modul pty/termios tidak tersedia untuk sesi interaktif POSIX.',
-  };
-  return cachedPtyProbe;
+  });
 }
 
 function stripAnsiSequences(input) {
@@ -83,7 +181,8 @@ function stripAnsiSequences(input) {
  * with shell: false and framed stdin/resize/terminate control channel.
  */
 function spawnInteractivePtyCli(resolved, cliArgs = [], options = {}) {
-  const probe = inspectPtySupport(options.platform || process.platform);
+  const targetPlatform = options.platform || process.platform;
+  const probe = inspectPtySupport(targetPlatform);
   if (!probe.supported) {
     throw new Error(probe.reason || 'Backend PTY tidak tersedia.');
   }
@@ -96,20 +195,13 @@ function spawnInteractivePtyCli(resolved, cliArgs = [], options = {}) {
 
   const spec = buildSpawnSpec(resolved, cliArgs, {
     env: childEnv,
-    platform: options.platform || process.platform,
+    platform: targetPlatform,
   });
 
   let hostCommand;
   let hostArgs;
-  if ((options.platform || process.platform) === 'win32') {
-    const psExe = path.join(
-      process.env.SystemRoot || 'C:\\Windows',
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe'
-    );
-    hostCommand = fs.existsSync(psExe) ? psExe : 'powershell.exe';
+  if (targetPlatform === 'win32') {
+    hostCommand = probe.powershellBin || 'powershell.exe';
     hostArgs = [
       '-NoProfile',
       '-NonInteractive',
@@ -151,6 +243,42 @@ function spawnInteractivePtyCli(resolved, cliArgs = [], options = {}) {
     }
   };
 
+  let terminatePromise = null;
+  const terminateAsync = (timeoutMs = 3000) => {
+    if (terminatePromise) return terminatePromise;
+    terminatePromise = (async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        writeControlFrame({ type: 'terminate' });
+        try {
+          if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+            child.stdin.end();
+          }
+        } catch {
+          // ignore
+        }
+        // Give ConPTY / POSIX PTY a short grace window to run ClosePseudoConsole / job cleanup cleanly
+        await new Promise((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            resolve();
+            return;
+          }
+          const grace = setTimeout(() => {
+            child.off('close', onClose);
+            resolve();
+          }, 600);
+          if (typeof grace.unref === 'function') grace.unref();
+          function onClose() {
+            clearTimeout(grace);
+            resolve();
+          }
+          child.once('close', onClose);
+        });
+      }
+      await terminateProcessTreeAsync(child, targetPlatform, timeoutMs);
+    })();
+    return terminatePromise;
+  };
+
   return {
     child,
     backend: probe.backend,
@@ -168,13 +296,16 @@ function spawnInteractivePtyCli(resolved, cliArgs = [], options = {}) {
     },
     terminate() {
       writeControlFrame({ type: 'terminate' });
-      terminateProcessTree(child);
+      terminateProcessTree(child, targetPlatform);
+      void terminateAsync();
     },
+    terminateAsync,
   };
 }
 
 module.exports = {
   inspectPtySupport,
+  resetPtySupportCache,
   spawnInteractivePtyCli,
   stripAnsiSequences,
 };

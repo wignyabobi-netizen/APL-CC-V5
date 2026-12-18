@@ -5,24 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import {
-  applyWorkflowStepFailure,
+  applyCoordinatorSessionCompleted,
+  applyCoordinatorTeammateEvent,
   approveWorkflowReviewGate,
-  buildStepExecutionPrompt,
+  buildCoordinatorGateApprovalPrompt,
+  buildCoordinatorWorkflowPrompt,
   compileWorkflowExecutionPlan,
-  computeWorkflowRunStatus,
   createInitialWorkflowRunState,
-  evaluateReadyWorkflowSteps,
-  retryFailedWorkflowStepState,
-  sanitizeWorkflowRunConversationId,
+  initializeCoordinatorRunSteps,
 } from './workflowEngine';
-import type { CustomAgentProfile, WorkflowConnection } from '../types/studio';
+import type { CustomAgentProfile, RuntimeTeammateTrace, WorkflowConnection } from '../types/studio';
 import type { LiveGraphNode } from './agentGraph';
 
 const require = createRequire(import.meta.url);
 const bridge = require('../../local-bridge/bridge.js');
 const FIXTURE_CLI = path.resolve('tests/fixtures/mock-claude-cli.mjs');
 
-async function readSseUntil(url: string, predicate: (ev: Record<string, unknown>) => boolean, timeoutMs = 4000) {
+async function readSseStream(url: string, stopPredicate: (ev: Record<string, unknown>) => boolean, timeoutMs = 5000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const events: Array<Record<string, unknown>> = [];
@@ -42,7 +41,7 @@ async function readSseUntil(url: string, predicate: (ev: Record<string, unknown>
         if (!line.startsWith('data: ')) continue;
         const parsed = JSON.parse(line.slice(6)) as Record<string, unknown>;
         events.push(parsed);
-        if (predicate(parsed)) {
+        if (stopPredicate(parsed)) {
           controller.abort();
           return events;
         }
@@ -57,8 +56,8 @@ async function readSseUntil(url: string, predicate: (ev: Record<string, unknown>
   }
 }
 
-test('workflowEngine compiles DAG and executes steps via Local Bridge with handoff, gate, failure, and retry', async () => {
-  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-cc-wf-ts-'));
+test('Unified Main Claude Coordinator runs entire compiled workflow over ONE interactive Agent Teams PTY session', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-cc-wf-coord-'));
   const lockFile = path.join(tmpWs, 'bridge.lock');
   const token = 'test-bridge-wf-ts-token-0123456789abcdef01234567';
   const prevCli = process.env.CLAUDE_CLI_PATH;
@@ -72,31 +71,6 @@ test('workflowEngine compiles DAG and executes steps via Local Bridge with hando
   });
   const baseUrl = `http://${handle.host}:${handle.port}`;
   const authHeaders = { Authorization: `Bearer ${token}` };
-
-  async function executeBridgeStep(stepConvId: string, prompt: string, agentName: string | null) {
-    const tRes = await fetch(`${baseUrl}/session/${stepConvId}/stream-ticket`, {
-      method: 'POST',
-      headers: authHeaders,
-    });
-    const { ticket } = (await tRes.json()) as { ticket: string };
-    const sse = readSseUntil(
-      `${baseUrl}/session/${stepConvId}/events?ticket=${encodeURIComponent(ticket)}`,
-      (ev) => ev.type === 'session:completed'
-    );
-    await new Promise((r) => setTimeout(r, 50));
-    const sendRes = await fetch(`${baseUrl}/session/send`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversationId: stepConvId, prompt, cwd: tmpWs, agentName: agentName || undefined }),
-    });
-    assert.equal(sendRes.status, 202);
-    const events = await sse;
-    const done = events.find((e) => e.type === 'session:completed') as { exitCode?: number } | undefined;
-    const resultEv = events.find(
-      (e) => e.type === 'claude:event' && (e.event as { type?: string })?.type === 'result'
-    ) as { event?: { result?: string } } | undefined;
-    return { exitCode: done?.exitCode ?? 1, output: resultEv?.event?.result || '' };
-  }
 
   try {
     const customAgents: CustomAgentProfile[] = [
@@ -139,58 +113,115 @@ test('workflowEngine compiles DAG and executes steps via Local Bridge with hando
       },
     ];
 
-    const plan = compileWorkflowExecutionPlan({ sessionId: 'conv-wf', nodes, connections, customAgents });
+    const plan = compileWorkflowExecutionPlan({ sessionId: 'conv-coord-wf', nodes, connections, customAgents });
     assert.equal(plan.ok, true);
-    assert.equal(plan.waves.length, 2);
 
-    let run = createInitialWorkflowRunState({ runId: 'wfr-ts1', plan, rootGoal: 'Build feature' });
-    const ev0 = evaluateReadyWorkflowSteps(run);
-    assert.deepEqual(ev0.toLaunch, ['agent:local:planner']);
+    const coordinatorPrompt = buildCoordinatorWorkflowPrompt({
+      plan,
+      rootGoal: 'Build feature safely',
+      connections,
+      customAgents,
+    });
+    assert.match(coordinatorPrompt, /MAIN CLAUDE COORDINATOR DIRECTIVE/);
 
-    const out0 = await executeBridgeStep(
-      sanitizeWorkflowRunConversationId(run.runId, 'agent:local:planner', 1),
-      buildStepExecutionPrompt({ runState: run, step: plan.stepById['agent:local:planner'], connections, customAgents }),
-      'planner'
+    let run = initializeCoordinatorRunSteps(
+      createInitialWorkflowRunState({
+        runId: 'wfr-coord-ts',
+        plan,
+        rootGoal: 'Build feature safely',
+        coordinatorConversationId: 'conv-coord-wf',
+      })
     );
-    assert.equal(out0.exitCode, 0);
-    run = {
-      ...run,
-      steps: {
-        ...run.steps,
-        'agent:local:planner': { ...run.steps['agent:local:planner'], status: 'completed', outputText: out0.output },
-      },
-    };
+    // Step 0 starts running; Step 1 waits behind Review Gate
+    assert.equal(run.steps['agent:local:planner'].status, 'running');
+    assert.equal(run.steps['agent:local:worker'].status, 'pending');
 
-    const ev1 = evaluateReadyWorkflowSteps(run);
-    assert.deepEqual(ev1.toPauseForReview, ['agent:local:worker']);
-    run = {
-      ...run,
-      steps: {
-        ...run.steps,
-        'agent:local:worker': { ...run.steps['agent:local:worker'], status: 'awaiting-review' },
-      },
-    };
-    assert.equal(computeWorkflowRunStatus(run), 'paused-review');
-
-    run = approveWorkflowReviewGate(run, 'agent:local:worker');
-    const ev2 = evaluateReadyWorkflowSteps(run);
-    assert.deepEqual(ev2.toLaunch, ['agent:local:worker']);
-
-    // Simulate failure & retry recovery
-    run = applyWorkflowStepFailure(run, 'agent:local:worker', 'Transient error');
-    assert.equal(run.status, 'failed');
-    run = retryFailedWorkflowStepState(run, 'agent:local:worker');
-    const evRetry = evaluateReadyWorkflowSteps(run);
-    assert.deepEqual(evRetry.toLaunch, ['agent:local:worker']);
-
-    const out1 = await executeBridgeStep(
-      sanitizeWorkflowRunConversationId(run.runId, 'agent:local:worker', 2),
-      buildStepExecutionPrompt({ runState: run, step: plan.stepById['agent:local:worker'], connections, customAgents }),
-      'worker'
+    const tRes = await fetch(`${baseUrl}/session/conv-coord-wf/stream-ticket`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    const { ticket } = (await tRes.json()) as { ticket: string };
+    const ssePromise = readSseStream(
+      `${baseUrl}/session/conv-coord-wf/events?ticket=${encodeURIComponent(ticket)}`,
+      (ev) => ev.type === 'session:completed'
     );
-    assert.equal(out1.exitCode, 0);
-    assert.match(out1.output, /\[agent=planner\] Echo:/);
-    assert.match(out1.output, /\[agent=worker\] Echo:/);
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Launch ONE interactive Main Claude Coordinator session (NO -p!)
+    const startRes = await fetch(`${baseUrl}/session/interactive/start`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        conversationId: 'conv-coord-wf',
+        cwd: tmpWs,
+        teammateMode: 'in-process',
+        agentTeams: true,
+        prompt: coordinatorPrompt.replace(/\n/g, ' | '),
+      }),
+    });
+    assert.equal(startRes.status, 202);
+    assert.equal(handle.bridge.activeRuns.size, 1);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Native teammate planner spawns and completes -> worker hits Review Gate!
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'spawn:planner' }),
+    });
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'complete:planner' }),
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Approve gate -> send approval prompt into the SAME interactive Coordinator session
+    const gatePrompt = buildCoordinatorGateApprovalPrompt({
+      runState: run,
+      step: plan.stepById['agent:local:worker'],
+    });
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: gatePrompt.replace(/\n/g, ' ') }),
+    });
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'spawn:worker' }),
+    });
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'complete:worker' }),
+    });
+    await fetch(`${baseUrl}/session/conv-coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'exit' }),
+    });
+
+    const events = await ssePromise;
+    // Replay actual observed native claude:teammate runtime events into workflowEngine
+    for (const ev of events) {
+      if (ev.type === 'claude:teammate' && ev.teammate) {
+        const res = applyCoordinatorTeammateEvent(run, ev.teammate as RuntimeTeammateTrace);
+        run = res.nextState;
+        if (res.newlyPausedGateIds.includes('agent:local:worker')) {
+          run = approveWorkflowReviewGate(run, 'agent:local:worker');
+        }
+      } else if (ev.type === 'session:completed') {
+        run = applyCoordinatorSessionCompleted(run, (ev.exitCode as number) ?? 0);
+      }
+    }
+
+    assert.equal(run.steps['agent:local:planner'].status, 'completed');
+    assert.equal(run.steps['agent:local:planner'].matchedTeammateName, 'planner');
+    assert.equal(run.steps['agent:local:worker'].status, 'completed');
+    assert.equal(run.steps['agent:local:worker'].matchedTeammateName, 'worker');
+    assert.equal(run.status, 'completed');
   } finally {
     await handle.stop();
     if (prevCli === undefined) delete process.env.CLAUDE_CLI_PATH;

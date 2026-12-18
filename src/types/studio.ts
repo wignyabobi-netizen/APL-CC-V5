@@ -505,6 +505,8 @@ export interface WorkflowExecutionPlan {
 export interface WorkflowStepRuntimeState {
   nodeId: string;
   runConversationId: string | null;
+  matchedTeammateId?: string | null;
+  matchedTeammateName?: string | null;
   status: WorkflowStepStatus;
   stageLabel: string;
   outputText: string;
@@ -521,6 +523,8 @@ export interface WorkflowStepRuntimeState {
 export interface WorkflowRunState {
   runId: string;
   sessionId: string;
+  coordinatorConversationId?: string;
+  coordinatorMode?: 'native-agent-teams';
   rootGoal: string;
   status: 'idle' | 'running' | 'paused-review' | 'completed' | 'failed' | 'stopped';
   startedAt: string;

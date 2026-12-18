@@ -1,5 +1,9 @@
 import {
   CustomAgentProfile,
+  FileChangeRecord,
+  PermissionPromptRequest,
+  RuntimeTeammateTrace,
+  ToolTraceItem,
   WorkflowCompiledStep,
   WorkflowCompiledWave,
   WorkflowConnection,
@@ -239,13 +243,17 @@ export function createInitialWorkflowRunState(options: {
   plan: WorkflowExecutionPlan;
   rootGoal: string;
   startedAt?: string;
+  coordinatorConversationId?: string;
 }): WorkflowRunState {
   const startedAt = options.startedAt || new Date().toISOString();
+  const coordinatorId = options.coordinatorConversationId || options.plan.sessionId;
   const steps: Record<string, WorkflowStepRuntimeState> = {};
   for (const step of options.plan.steps) {
     steps[step.nodeId] = {
       nodeId: step.nodeId,
-      runConversationId: null,
+      runConversationId: coordinatorId,
+      matchedTeammateId: null,
+      matchedTeammateName: null,
       status: 'pending',
       stageLabel: '',
       outputText: '',
@@ -263,6 +271,8 @@ export function createInitialWorkflowRunState(options: {
   return {
     runId: options.runId,
     sessionId: options.plan.sessionId,
+    coordinatorConversationId: coordinatorId,
+    coordinatorMode: 'native-agent-teams',
     rootGoal: options.rootGoal.trim(),
     status: 'running',
     startedAt,
@@ -574,3 +584,612 @@ export function retryFailedWorkflowStepState(
     steps: nextSteps,
   };
 }
+
+// =========================================================================
+// UNIFIED MAIN CLAUDE COORDINATOR + NATIVE AGENT TEAMS WORKFLOW EXECUTION
+// =========================================================================
+
+export function buildCoordinatorWorkflowPrompt(options: {
+  plan: WorkflowExecutionPlan;
+  rootGoal: string;
+  connections: WorkflowConnection[];
+  customAgents: CustomAgentProfile[];
+}): string {
+  const { plan, rootGoal, connections, customAgents } = options;
+  const agentById = new Map<string, CustomAgentProfile>(
+    customAgents.map((a) => [a.id, a])
+  );
+  const lines: string[] = [];
+
+  lines.push(
+    rootGoal.trim()
+      ? `[WORKFLOW GOAL]\n${rootGoal.trim()}`
+      : `[WORKFLOW GOAL]\nExecute the compiled Agent Map workflow accurately using Native Agent Teams.`
+  );
+
+  lines.push(
+    [
+      '[MAIN CLAUDE COORDINATOR DIRECTIVE]',
+      'You are the interactive Main Claude Coordinator (Team Lead). Execute this workflow using native Claude Code Agent Teams (`TeammateTool` / in-process teammates).',
+      '1. Follow every wave, dependency, sequential chain, parallel fan-out, handoff contract, and failure policy listed below.',
+      '2. For each agent node, spawn a native Claude Code teammate using its exact agent name (`<agentName>` or step title) and include its instructions and upstream handoff context.',
+      '3. Run steps in a parallel wave concurrently as teammates; wait for all dependencies before launching downstream waves.',
+      '4. CRITICAL REVIEW GATE RULE: Do NOT start any step marked [REVIEW GATE: WAIT FOR APPROVAL] until upstream dependencies complete AND the user explicitly sends approval.',
+      '5. Report teammate status, concise deliverable summaries, changed file paths, and errors clearly.',
+    ].join('\n')
+  );
+
+  const waveBlocks: string[] = [];
+  for (const wave of plan.waves) {
+    const waveHeader = `Wave ${wave.waveIndex + 1} (${wave.executionMode.toUpperCase()} · ${wave.stepIds.length} step(s)):`;
+    const stepLines: string[] = [waveHeader];
+    for (const stepId of wave.stepIds) {
+      const step = plan.stepById[stepId];
+      if (!step) continue;
+      const agent =
+        step.kind === 'agent'
+          ? agentById.get(step.refId) || customAgents.find((a) => a.name === step.agentName)
+          : undefined;
+      const depNames = step.dependsOn
+        .map((id) => plan.stepById[id]?.title || id)
+        .join(', ');
+      const incomingHandoffs = connections
+        .filter((c) => c.targetNodeId === step.nodeId && plan.stepById[c.sourceNodeId])
+        .map((c) => {
+          const srcTitle = plan.stepById[c.sourceNodeId]?.title || c.sourceNodeId;
+          const label = c.handoffTemplate?.trim() || c.label?.trim() || c.type || 'handoff';
+          return `${srcTitle} -> ${label}`;
+        });
+
+      const meta = [
+        `nodeId=${step.nodeId}`,
+        `kind=${step.kind}`,
+        step.agentName ? `teammateName=${step.agentName}` : 'role=coordinator',
+        depNames ? `dependsOn=[${depNames}]` : 'dependsOn=[]',
+        `failurePolicy=${step.failurePolicy}`,
+        step.requiresReviewGate ? 'REVIEW GATE: WAIT FOR APPROVAL' : 'autoProceed=true',
+      ].join(' | ');
+
+      stepLines.push(`  - Step "${step.title}" (${meta})`);
+      if (agent?.description) {
+        stepLines.push(`    Role: ${agent.description}`);
+      }
+      if (agent && agent.tools.length > 0) {
+        stepLines.push(`    Tools: ${agent.tools.join(', ')}`);
+      }
+      if (step.stepPrompt) {
+        stepLines.push(`    Instruction: ${step.stepPrompt}`);
+      } else if (agent?.instructions) {
+        stepLines.push(`    Instruction: ${agent.instructions.slice(0, 600)}`);
+      }
+      if (incomingHandoffs.length > 0) {
+        stepLines.push(`    Upstream Handoff: ${incomingHandoffs.join('; ')}`);
+      }
+    }
+    waveBlocks.push(stepLines.join('\n'));
+  }
+
+  lines.push(`[COMPILED AGENT MAP EXECUTION PLAN (${plan.executionMode.toUpperCase()})]\n${waveBlocks.join('\n\n')}`);
+  return lines.join('\n\n');
+}
+
+export function buildCoordinatorGateApprovalPrompt(options: {
+  runState: WorkflowRunState;
+  step: WorkflowCompiledStep;
+}): string {
+  const { runState, step } = options;
+  const upstreamNotes = step.dependsOn
+    .map((depId) => {
+      const ds = runState.plan.stepById[depId];
+      const dr = runState.steps[depId];
+      return `${ds?.title || depId}: ${dr?.outputText?.trim().slice(0, 400) || dr?.status || 'completed'}`;
+    })
+    .join('\n');
+
+  return [
+    `[REVIEW GATE APPROVED] Continue workflow with step "${step.title}" (nodeId=${step.nodeId}${step.agentName ? `, teammateName=${step.agentName}` : ''}).`,
+    step.stepPrompt ? `Step instruction: ${step.stepPrompt}` : '',
+    upstreamNotes ? `Approved upstream context:\n${upstreamNotes}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildCoordinatorRetryPrompt(options: {
+  step: WorkflowCompiledStep;
+}): string {
+  const { step } = options;
+  return [
+    `[RETRY WORKFLOW STEP] Retry step "${step.title}" (nodeId=${step.nodeId}${step.agentName ? `, teammateName=${step.agentName}` : ''}) and then continue any newly unblocked downstream steps according to the plan.`,
+    step.stepPrompt ? `Step instruction: ${step.stepPrompt}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function initializeCoordinatorRunSteps(
+  runState: WorkflowRunState,
+  nowIso = new Date().toISOString()
+): WorkflowRunState {
+  const evalRes = evaluateReadyWorkflowSteps(runState);
+  const nextSteps: Record<string, WorkflowStepRuntimeState> = { ...runState.steps };
+
+  for (const gateId of evalRes.toPauseForReview) {
+    const existing = nextSteps[gateId];
+    if (existing && existing.status === 'pending') {
+      nextSteps[gateId] = {
+        ...existing,
+        status: 'awaiting-review',
+        stageLabel: 'Waiting for user review gate approval',
+      };
+    }
+  }
+
+  for (const readyId of evalRes.toLaunch) {
+    const existing = nextSteps[readyId];
+    const compiled = runState.plan.stepById[readyId];
+    if (existing && existing.status === 'pending') {
+      nextSteps[readyId] = {
+        ...existing,
+        status: 'running',
+        startedAt: existing.startedAt || nowIso,
+        stageLabel: compiled?.agentName
+          ? `Coordinator dispatched · awaiting @${compiled.agentName}`
+          : 'Main Claude Coordinator active',
+      };
+    }
+  }
+
+  const draft: WorkflowRunState = {
+    ...runState,
+    steps: nextSteps,
+  };
+  return {
+    ...draft,
+    status: computeWorkflowRunStatus(draft),
+  };
+}
+
+function normalizeMatchToken(raw: string | null | undefined): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+    .replace(/[^a-z0-9_-]/g, '');
+}
+
+function matchTeammateToStepId(
+  runState: WorkflowRunState,
+  teammate: RuntimeTeammateTrace
+): string | null {
+  const candidates = runState.plan.steps.filter((s) => {
+    const st = runState.steps[s.nodeId];
+    if (!st) return false;
+    if (st.status === 'blocked' || st.status === 'stopped') return false;
+    if (st.status === 'awaiting-review' && !st.gateApproved) return false;
+    return true;
+  });
+
+  // 1. Exact ID match
+  const byId = candidates.find((s) => runState.steps[s.nodeId]?.matchedTeammateId === teammate.id);
+  if (byId) return byId.nodeId;
+
+  const tmName = normalizeMatchToken(teammate.name);
+  const tmRole = normalizeMatchToken(teammate.role);
+  const tmTaskLower = String(teammate.task || '').toLowerCase();
+
+  const sortPriority = (a: WorkflowCompiledStep, b: WorkflowCompiledStep) => {
+    const sa = runState.steps[a.nodeId]?.status;
+    const sb = runState.steps[b.nodeId]?.status;
+    const rank = (status: string | undefined) =>
+      status === 'running' ? 0 : status === 'awaiting-permission' ? 1 : status === 'pending' ? 2 : 3;
+    return rank(sa) - rank(sb) || a.orderIndex - b.orderIndex;
+  };
+
+  // 2. Direct agentName / title / matchedTeammateName match
+  const directMatches = candidates
+    .filter((s) => {
+      const st = runState.steps[s.nodeId];
+      const agentTok = normalizeMatchToken(s.agentName);
+      const titleTok = normalizeMatchToken(s.title);
+      const prevNameTok = normalizeMatchToken(st?.matchedTeammateName);
+      return (
+        (prevNameTok && prevNameTok === tmName) ||
+        (agentTok && (agentTok === tmName || agentTok === tmRole)) ||
+        (titleTok && titleTok === tmName)
+      );
+    })
+    .sort(sortPriority);
+  if (directMatches.length > 0) return directMatches[0].nodeId;
+
+  // 3. Explicit reference inside teammate.task (nodeId, agentName, or title)
+  const taskMatches = candidates
+    .filter((s) => {
+      if (tmTaskLower.includes(s.nodeId.toLowerCase())) return true;
+      if (s.agentName && s.agentName.length >= 2 && tmTaskLower.includes(s.agentName.toLowerCase())) return true;
+      if (s.title && s.title.length >= 3 && tmTaskLower.includes(s.title.toLowerCase())) return true;
+      return false;
+    })
+    .sort(sortPriority);
+  if (taskMatches.length > 0) return taskMatches[0].nodeId;
+
+  // 4. Conservative fallback: if there is a currently running agent step without an assigned different teammate
+  const runningUnassigned = candidates.filter((s) => {
+    const st = runState.steps[s.nodeId];
+    return (
+      s.kind === 'agent' &&
+      st?.status === 'running' &&
+      (!st.matchedTeammateId || st.matchedTeammateId === teammate.id)
+    );
+  });
+  if (runningUnassigned.length === 1) {
+    return runningUnassigned[0].nodeId;
+  }
+
+  return null;
+}
+
+export function applyCoordinatorTeammateEvent(
+  runState: WorkflowRunState,
+  teammate: RuntimeTeammateTrace,
+  timestamp = new Date().toTimeString().slice(0, 8),
+  nowIso = new Date().toISOString()
+): { nextState: WorkflowRunState; newlyPausedGateIds: string[] } {
+  if (runState.status === 'stopped') {
+    return { nextState: runState, newlyPausedGateIds: [] };
+  }
+
+  const targetStepId = matchTeammateToStepId(runState, teammate);
+  if (!targetStepId) {
+    return { nextState: runState, newlyPausedGateIds: [] };
+  }
+
+  const existing = runState.steps[targetStepId];
+  if (!existing) {
+    return { nextState: runState, newlyPausedGateIds: [] };
+  }
+
+  if (teammate.status === 'error') {
+    const failedState = applyWorkflowStepFailure(
+      runState,
+      targetStepId,
+      teammate.task || `Teammate @${teammate.name} failed`,
+      nowIso
+    );
+    failedState.steps[targetStepId] = {
+      ...failedState.steps[targetStepId],
+      matchedTeammateId: teammate.id,
+      matchedTeammateName: teammate.name,
+    };
+    return { nextState: failedState, newlyPausedGateIds: [] };
+  }
+
+  const nextSteps: Record<string, WorkflowStepRuntimeState> = { ...runState.steps };
+  const activityLine = `[${timestamp} @${teammate.name}] ${teammate.task || teammate.status}`;
+  const hasLine = existing.outputText.includes(activityLine);
+  const nextOutput = hasLine
+    ? existing.outputText
+    : `${existing.outputText}${existing.outputText ? '\n' : ''}${activityLine}`.slice(-8000);
+
+  if (teammate.status === 'completed') {
+    nextSteps[targetStepId] = {
+      ...existing,
+      matchedTeammateId: teammate.id,
+      matchedTeammateName: teammate.name,
+      status: 'completed',
+      pendingPermission: null,
+      startedAt: existing.startedAt || nowIso,
+      completedAt: existing.completedAt || nowIso,
+      stageLabel: `${teammate.name}: ${teammate.task || 'Completed'}`,
+      outputText: nextOutput,
+    };
+  } else if (teammate.status === 'stopped') {
+    nextSteps[targetStepId] = {
+      ...existing,
+      matchedTeammateId: teammate.id,
+      matchedTeammateName: teammate.name,
+      status: 'stopped',
+      pendingPermission: null,
+      completedAt: nowIso,
+      stageLabel: `${teammate.name}: stopped`,
+      outputText: nextOutput,
+    };
+  } else {
+    // running or idle
+    nextSteps[targetStepId] = {
+      ...existing,
+      matchedTeammateId: teammate.id,
+      matchedTeammateName: teammate.name,
+      status: existing.status === 'completed' ? 'completed' : 'running',
+      startedAt: existing.startedAt || nowIso,
+      stageLabel: `${teammate.name}: ${teammate.task || teammate.status}`,
+      outputText: nextOutput,
+    };
+  }
+
+  // After teammate activity / completion, evaluate newly ready downstream steps & review gates
+  let draft: WorkflowRunState = {
+    ...runState,
+    steps: nextSteps,
+  };
+  const ready = evaluateReadyWorkflowSteps(draft);
+  const newlyPausedGateIds: string[] = [];
+
+  for (const gateId of ready.toPauseForReview) {
+    const g = draft.steps[gateId];
+    if (g && g.status === 'pending') {
+      newlyPausedGateIds.push(gateId);
+      draft.steps[gateId] = {
+        ...g,
+        status: 'awaiting-review',
+        stageLabel: 'Waiting for user review gate approval',
+      };
+    }
+  }
+  for (const launchId of ready.toLaunch) {
+    const s = draft.steps[launchId];
+    const compiled = draft.plan.stepById[launchId];
+    if (s && s.status === 'pending') {
+      draft.steps[launchId] = {
+        ...s,
+        status: 'running',
+        startedAt: s.startedAt || nowIso,
+        stageLabel: compiled?.agentName
+          ? `Coordinator ready · awaiting @${compiled.agentName}`
+          : 'Coordinator active',
+      };
+    }
+  }
+
+  const nextStatus = computeWorkflowRunStatus(draft);
+  return {
+    nextState: {
+      ...draft,
+      status: nextStatus,
+      completedAt:
+        nextStatus === 'completed' || nextStatus === 'failed'
+          ? draft.completedAt || nowIso
+          : null,
+    },
+    newlyPausedGateIds,
+  };
+}
+
+function findTargetStepIdsForRuntimeStream(
+  runState: WorkflowRunState,
+  textHint?: string
+): string[] {
+  const hintLower = String(textHint || '').toLowerCase();
+  const runningSteps = runState.plan.steps.filter(
+    (s) => runState.steps[s.nodeId]?.status === 'running'
+  );
+  if (runningSteps.length === 0) return [];
+
+  if (hintLower) {
+    const mentioned = runningSteps.filter((s) => {
+      const tm = runState.steps[s.nodeId]?.matchedTeammateName;
+      if (tm && hintLower.includes(tm.toLowerCase())) return true;
+      if (s.agentName && hintLower.includes(s.agentName.toLowerCase())) return true;
+      if (s.title.length >= 3 && hintLower.includes(s.title.toLowerCase())) return true;
+      return false;
+    });
+    if (mentioned.length > 0) return mentioned.map((s) => s.nodeId);
+  }
+
+  if (runningSteps.length === 1) return [runningSteps[0].nodeId];
+  const sessionStep = runningSteps.find((s) => s.kind === 'session');
+  return sessionStep ? [sessionStep.nodeId] : [runningSteps[0].nodeId];
+}
+
+export function applyCoordinatorPtyOutput(
+  runState: WorkflowRunState,
+  cleanText: string
+): WorkflowRunState {
+  if (!cleanText || runState.status === 'stopped') return runState;
+  const targets = findTargetStepIdsForRuntimeStream(runState, cleanText);
+  if (targets.length === 0) return runState;
+
+  const nextSteps = { ...runState.steps };
+  for (const nodeId of targets) {
+    const st = nextSteps[nodeId];
+    if (!st || st.status !== 'running') continue;
+    nextSteps[nodeId] = {
+      ...st,
+      outputText: `${st.outputText}${cleanText}`.slice(-8000),
+    };
+  }
+  return { ...runState, steps: nextSteps };
+}
+
+export function applyCoordinatorNdjsonDelta(
+  runState: WorkflowRunState,
+  delta: {
+    toolStarts?: ToolTraceItem[];
+    fileChanges?: FileChangeRecord[];
+    assistantTextChunks?: string[];
+    partialTextDeltas?: string[];
+    stageLabel?: string | null;
+  }
+): WorkflowRunState {
+  if (runState.status === 'stopped') return runState;
+  const chunk =
+    delta.partialTextDeltas?.join('') ||
+    delta.assistantTextChunks?.join('\n') ||
+    '';
+  const targets = findTargetStepIdsForRuntimeStream(runState, chunk || delta.stageLabel || '');
+  if (targets.length === 0) return runState;
+
+  const addedTools = delta.toolStarts?.length || 0;
+  const addedFiles = (delta.fileChanges || []).map((f) => f.filePath);
+  const nextSteps = { ...runState.steps };
+  for (const nodeId of targets) {
+    const st = nextSteps[nodeId];
+    if (!st || st.status !== 'running') continue;
+    const mergedFiles =
+      addedFiles.length > 0
+        ? Array.from(new Set([...st.modifiedFiles, ...addedFiles]))
+        : st.modifiedFiles;
+    nextSteps[nodeId] = {
+      ...st,
+      toolCount: st.toolCount + addedTools,
+      fileChangesCount: st.fileChangesCount + addedFiles.length,
+      modifiedFiles: mergedFiles,
+      stageLabel: delta.stageLabel || st.stageLabel,
+      outputText: chunk ? `${st.outputText}${chunk}`.slice(-8000) : st.outputText,
+    };
+  }
+  return { ...runState, steps: nextSteps };
+}
+
+export function applyCoordinatorPermissionState(
+  runState: WorkflowRunState,
+  permissionRequest: PermissionPromptRequest | null
+): WorkflowRunState {
+  if (runState.status === 'stopped') return runState;
+  const nextSteps = { ...runState.steps };
+  if (permissionRequest) {
+    const targets = findTargetStepIdsForRuntimeStream(
+      runState,
+      permissionRequest.description || permissionRequest.toolName
+    );
+    const firstId = targets[0] || runState.plan.steps.find((s) => nextSteps[s.nodeId]?.status === 'running')?.nodeId;
+    if (firstId && nextSteps[firstId]) {
+      nextSteps[firstId] = {
+        ...nextSteps[firstId],
+        status: 'awaiting-permission',
+        pendingPermission: permissionRequest,
+        stageLabel: permissionRequest.description || 'Awaiting tool permission',
+      };
+    }
+  } else {
+    for (const [nid, st] of Object.entries(nextSteps)) {
+      if (st.status === 'awaiting-permission') {
+        nextSteps[nid] = {
+          ...st,
+          status: 'running',
+          pendingPermission: null,
+        };
+      }
+    }
+  }
+  return {
+    ...runState,
+    status: computeWorkflowRunStatus({ ...runState, steps: nextSteps }),
+    steps: nextSteps,
+  };
+}
+
+export function applyCoordinatorSessionStopped(
+  runState: WorkflowRunState,
+  nowIso = new Date().toISOString()
+): WorkflowRunState {
+  const nextSteps = { ...runState.steps };
+  for (const [nid, st] of Object.entries(nextSteps)) {
+    if (
+      st.status === 'running' ||
+      st.status === 'pending' ||
+      st.status === 'awaiting-review' ||
+      st.status === 'awaiting-permission'
+    ) {
+      nextSteps[nid] = {
+        ...st,
+        status: 'stopped',
+        pendingPermission: null,
+        completedAt: nowIso,
+      };
+    }
+  }
+  return {
+    ...runState,
+    status: 'stopped',
+    completedAt: nowIso,
+    steps: nextSteps,
+  };
+}
+
+export function applyCoordinatorSessionError(
+  runState: WorkflowRunState,
+  errorText: string,
+  nowIso = new Date().toISOString()
+): WorkflowRunState {
+  let draft = runState;
+  const activeIds = runState.plan.steps
+    .filter((s) => {
+      const st = runState.steps[s.nodeId]?.status;
+      return st === 'running' || st === 'awaiting-permission';
+    })
+    .map((s) => s.nodeId);
+
+  if (activeIds.length === 0) {
+    const firstPending = runState.plan.steps.find(
+      (s) => runState.steps[s.nodeId]?.status === 'pending'
+    );
+    if (firstPending) {
+      draft = applyWorkflowStepFailure(draft, firstPending.nodeId, errorText, nowIso);
+    }
+  } else {
+    for (const id of activeIds) {
+      draft = applyWorkflowStepFailure(draft, id, errorText, nowIso);
+    }
+  }
+  return draft;
+}
+
+export function applyCoordinatorSessionCompleted(
+  runState: WorkflowRunState,
+  exitCode: number | null | undefined,
+  nowIso = new Date().toISOString()
+): WorkflowRunState {
+  if (runState.status === 'stopped') return runState;
+  if (exitCode && exitCode !== 0) {
+    return applyCoordinatorSessionError(
+      runState,
+      `Main Claude Coordinator exited with code ${exitCode}`,
+      nowIso
+    );
+  }
+
+  let nextSteps = { ...runState.steps };
+  for (const step of runState.plan.steps) {
+    const st = nextSteps[step.nodeId];
+    if (!st) continue;
+    if (st.status === 'running' || st.status === 'awaiting-permission') {
+      nextSteps[step.nodeId] = {
+        ...st,
+        status: 'completed',
+        pendingPermission: null,
+        completedAt: st.completedAt || nowIso,
+        stageLabel: 'Completed by Main Claude Coordinator',
+      };
+    }
+  }
+
+  let draft: WorkflowRunState = {
+    ...runState,
+    steps: nextSteps,
+  };
+
+  // Promote any newly unblocked Review Gate instead of falsely skipping or marking completed
+  const evalAfterExit = evaluateReadyWorkflowSteps(draft);
+  for (const gateId of evalAfterExit.toPauseForReview) {
+    const g = draft.steps[gateId];
+    if (g && g.status === 'pending') {
+      draft.steps[gateId] = {
+        ...g,
+        status: 'awaiting-review',
+        stageLabel: 'Waiting for user review gate approval',
+      };
+    }
+  }
+
+  const nextStatus = computeWorkflowRunStatus(draft);
+  return {
+    ...draft,
+    status: nextStatus,
+    completedAt:
+      nextStatus === 'completed' || nextStatus === 'failed'
+        ? draft.completedAt || nowIso
+        : null,
+  };
+}
+

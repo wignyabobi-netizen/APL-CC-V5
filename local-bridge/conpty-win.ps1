@@ -17,8 +17,11 @@ using Microsoft.Win32.SafeHandles;
 
 public static class AplConPty {
     public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    public const uint CREATE_SUSPENDED = 0x00000004;
     public const uint STARTF_USESTDHANDLES = 0x00000100;
     public static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
+    public const int JobObjectExtendedLimitInformation = 9;
+    public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COORD {
@@ -70,6 +73,39 @@ public static class AplConPty {
         public int dwThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CreatePipe(out SafeFileHandle hReadPipe, out SafeFileHandle hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, int nSize);
 
@@ -92,6 +128,18 @@ public static class AplConPty {
     public static extern bool DeleteProcThreadAttributeList(IntPtr lpAttributeList);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool CreateProcessW(
         string lpApplicationName,
         StringBuilder lpCommandLine,
@@ -104,6 +152,9 @@ public static class AplConPty {
         ref STARTUPINFOEX lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation
     );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
@@ -179,27 +230,52 @@ if (-not [AplConPty]::UpdateProcThreadAttribute($attrList, 0, [AplConPty]::PROC_
   throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
 }
 
+$hJob = [AplConPty]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($hJob -ne [IntPtr]::Zero) {
+  $jobInfo = New-Object AplConPty+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+  $jobInfo.BasicLimitInformation.LimitFlags = [AplConPty]::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+  $jobInfoSize = [System.Runtime.InteropServices.Marshal]::SizeOf($jobInfo)
+  $jobInfoPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($jobInfoSize)
+  try {
+    [System.Runtime.InteropServices.Marshal]::StructureToPtr($jobInfo, $jobInfoPtr, $false)
+    [void][AplConPty]::SetInformationJobObject($hJob, [AplConPty]::JobObjectExtendedLimitInformation, $jobInfoPtr, [uint32]$jobInfoSize)
+  } finally {
+    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($jobInfoPtr)
+  }
+}
+
 $si = New-Object AplConPty+STARTUPINFOEX
 $si.StartupInfo.cb = [System.Runtime.InteropServices.Marshal]::SizeOf($si)
 $si.lpAttributeList = $attrList
 
 $pi = New-Object AplConPty+PROCESS_INFORMATION
 $sbCmd = New-Object System.Text.StringBuilder($cmdLine)
+$creationFlags = [AplConPty]::EXTENDED_STARTUPINFO_PRESENT -bor [AplConPty]::CREATE_SUSPENDED
 $ok = [AplConPty]::CreateProcessW(
   $null,
   $sbCmd,
   [IntPtr]::Zero,
   [IntPtr]::Zero,
   $false,
-  [AplConPty]::EXTENDED_STARTUPINFO_PRESENT,
+  $creationFlags,
   [IntPtr]::Zero,
   (Get-Location).Path,
   [ref]$si,
   [ref]$pi
 )
 if (-not $ok) {
-  throw (New-Object System.ComponentModel.Win32Exception([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+  $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  if ($hJob -ne [IntPtr]::Zero) { [void][AplConPty]::CloseHandle($hJob) }
+  [AplConPty]::ClosePseudoConsole($hPC)
+  [AplConPty]::DeleteProcThreadAttributeList($attrList)
+  [System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList)
+  throw (New-Object System.ComponentModel.Win32Exception($err))
 }
+
+if ($hJob -ne [IntPtr]::Zero) {
+  [void][AplConPty]::AssignProcessToJobObject($hJob, $pi.hProcess)
+}
+[void][AplConPty]::ResumeThread($pi.hThread)
 
 $ptyWriteStream = New-Object System.IO.FileStream($inWrite, [System.IO.FileAccess]::Write)
 $ptyReadStream = New-Object System.IO.FileStream($outRead, [System.IO.FileAccess]::Read)
@@ -208,17 +284,25 @@ $stdoutStream = [Console]::OpenStandardOutput()
 $readerJob = [System.Threading.Tasks.Task]::Run([Action]{
   $buf = New-Object byte[] 8192
   while ($true) {
-    $read = $ptyReadStream.Read($buf, 0, $buf.Length)
-    if ($read -le 0) { break }
-    $stdoutStream.Write($buf, 0, $read)
-    $stdoutStream.Flush()
+    try {
+      $read = $ptyReadStream.Read($buf, 0, $buf.Length)
+      if ($read -le 0) { break }
+      $stdoutStream.Write($buf, 0, $read)
+      $stdoutStream.Flush()
+    } catch {
+      break
+    }
   }
 })
 
 $stdinReader = [Console]::In
 $stdinJob = [System.Threading.Tasks.Task]::Run([Action]{
   while ($true) {
-    $line = $stdinReader.ReadLine()
+    try {
+      $line = $stdinReader.ReadLine()
+    } catch {
+      break
+    }
     if ($null -eq $line) { break }
     $trimmed = $line.Trim()
     if ($trimmed.Length -eq 0) { continue }
@@ -235,6 +319,9 @@ $stdinJob = [System.Threading.Tasks.Task]::Run([Action]{
         $r = [int16]([Math]::Max(5, [Math]::Min(200, [int]$msg.rows)))
         [void][AplConPty]::ResizePseudoConsole($hPC, (New-Object AplConPty+COORD ($c, $r)))
       } elseif ($msg.type -eq 'terminate') {
+        if ($hJob -ne [IntPtr]::Zero) {
+          [void][AplConPty]::TerminateJobObject($hJob, 1)
+        }
         [void][AplConPty]::TerminateProcess($pi.hProcess, 1)
         break
       }
@@ -248,11 +335,28 @@ $stdinJob = [System.Threading.Tasks.Task]::Run([Action]{
 [uint32]$exitCode = 0
 [void][AplConPty]::GetExitCodeProcess($pi.hProcess, [ref]$exitCode)
 
-[AplConPty]::ClosePseudoConsole($hPC)
-try { $readerJob.Wait(1000) | Out-Null } catch {}
+# Kill any remaining descendants inside the Win32 Job Object so workspace CWD locks release immediately
+if ($hJob -ne [IntPtr]::Zero) {
+  [void][AplConPty]::TerminateJobObject($hJob, $exitCode)
+}
+
 try { $ptyWriteStream.Dispose() } catch {}
+if ($hPC -ne [IntPtr]::Zero) {
+  [AplConPty]::ClosePseudoConsole($hPC)
+  $hPC = [IntPtr]::Zero
+}
+try { $readerJob.Wait(2000) | Out-Null } catch {}
+try { $ptyReadStream.Dispose() } catch {}
+try { $inWrite.Dispose() } catch {}
+try { $outRead.Dispose() } catch {}
+try { $stdoutStream.Flush() } catch {}
+try { $stdinJob.Wait(500) | Out-Null } catch {}
+
 [AplConPty]::DeleteProcThreadAttributeList($attrList)
 [System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList)
 [void][AplConPty]::CloseHandle($pi.hThread)
 [void][AplConPty]::CloseHandle($pi.hProcess)
+if ($hJob -ne [IntPtr]::Zero) {
+  [void][AplConPty]::CloseHandle($hJob)
+}
 exit [int]$exitCode

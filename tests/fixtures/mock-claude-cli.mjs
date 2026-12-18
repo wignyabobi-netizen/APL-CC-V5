@@ -186,9 +186,21 @@ if (hasInputStream) {
       process.stdout.write('Teammate researcher completed - Auth audit summary ready\n');
       return;
     }
+    if (text.startsWith('spawn:')) {
+      const name = text.slice(6).trim();
+      process.stdout.write(`Spawned teammate ${name} - Executing node ${name}\n`);
+      return;
+    }
+    if (text.startsWith('complete:')) {
+      const name = text.slice(9).trim();
+      process.stdout.write(`Teammate ${name} completed - Deliverable ready for ${name}\n`);
+      return;
+    }
     if (text === '__TEAM_DISK__') {
       const teamDir = path.join(process.cwd(), '.claude', 'teams', 'alpha');
+      const taskDir = path.join(process.cwd(), '.claude', 'tasks', 'alpha');
       fs.mkdirSync(teamDir, { recursive: true });
+      fs.mkdirSync(taskDir, { recursive: true });
       fs.writeFileSync(
         path.join(teamDir, 'config.json'),
         JSON.stringify({
@@ -197,6 +209,17 @@ if (hasInputStream) {
             { name: 'team-lead', agentType: 'coordinator', status: 'running' },
             { name: 'tester', agentType: 'qa', task: 'Run test suite', status: 'running' },
           ],
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(taskDir, '1.json'),
+        JSON.stringify({
+          id: '1',
+          owner: 'tester',
+          subject: 'Run test suite',
+          activeForm: 'Running test suite',
+          status: 'in_progress',
         }),
         'utf8'
       );

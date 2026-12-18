@@ -532,13 +532,12 @@ test('Native interactive Agent Teams PTY lifecycle: TTY spawn without -p, teamma
     });
     assert.equal(permReply.status, 200);
 
-    // 3. Stop cleanly and confirm activeRuns is cleared
+    // 3. Stop cleanly and confirm activeRuns is cleared immediately after awaited teardown
     const stopRes = await fetch(`${baseUrl}/session/conv-teams/stop`, {
       method: 'POST',
       headers: authHeaders,
     });
     assert.equal(stopRes.status, 200);
-    await new Promise((r) => setTimeout(r, 150));
     assert.equal(handle.bridge.activeRuns.size, 0);
 
     // 4. Resume interactive session with claudeSessionId
@@ -581,7 +580,7 @@ test('Native interactive Agent Teams PTY lifecycle: TTY spawn without -p, teamma
   }
 });
 
-test('Multi-agent Bridge orchestration runs parallel & sequential steps with handoff, __FAIL__, and retry', async () => {
+test('Single interactive Coordinator PTY session orchestrates parallel/sequential teammates cleanly and cleans temp workspace without EBUSY', async () => {
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-cc-wf-'));
   const lockFile = path.join(tmpWs, 'bridge.lock');
   const token = 'test-bridge-wf-token-0123456789abcdef0123456789';
@@ -597,48 +596,78 @@ test('Multi-agent Bridge orchestration runs parallel & sequential steps with han
   const baseUrl = `http://${handle.host}:${handle.port}`;
   const authHeaders = { Authorization: `Bearer ${token}` };
 
-  async function runBridgeStep(stepConvId, prompt, agentName) {
+  try {
     const { ticket } = await (
-      await fetch(`${baseUrl}/session/${stepConvId}/stream-ticket`, { method: 'POST', headers: authHeaders })
+      await fetch(`${baseUrl}/session/coord-wf/stream-ticket`, { method: 'POST', headers: authHeaders })
     ).json();
-    const sse = readSseUntil(
-      `${baseUrl}/session/${stepConvId}/events?ticket=${encodeURIComponent(ticket)}`,
+    const ssePromise = readSseUntil(
+      `${baseUrl}/session/coord-wf/events?ticket=${encodeURIComponent(ticket)}`,
       (ev) => ev.type === 'session:completed',
-      4000
+      5000
     );
-    await new Promise((r) => setTimeout(r, 50));
-    const sendRes = await fetch(`${baseUrl}/session/send`, {
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Single interactive Coordinator session with multi-line plan delivered safely via PTY stdin
+    const multilinePlanPrompt = [
+      'Coordinator Goal: Ship auth module',
+      'Wave 1: planner, auditor',
+      'Wave 2: worker (Review Gate)',
+    ].join(' | ');
+    const startRes = await fetch(`${baseUrl}/session/interactive/start`, {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversationId: stepConvId, prompt, cwd: tmpWs, agentName }),
+      body: JSON.stringify({
+        conversationId: 'coord-wf',
+        cwd: tmpWs,
+        teammateMode: 'in-process',
+        agentTeams: true,
+        prompt: multilinePlanPrompt,
+      }),
     });
-    assert.equal(sendRes.status, 202);
-    const { events } = await sse;
-    const done = events.find((e) => e.type === 'session:completed');
-    const resultEv = events.find((e) => e.type === 'claude:event' && e.event?.type === 'result');
-    return { exitCode: done?.exitCode ?? 1, output: resultEv?.event?.result || '' };
-  }
+    assert.equal(startRes.status, 202);
+    assert.equal(handle.bridge.activeRuns.size, 1);
 
-  try {
-    // Parallel wave 0: planner + auditor run simultaneously
-    const [w0a, w0b] = await Promise.all([
-      runBridgeStep('wf-step-a', 'Plan auth', 'planner'),
-      runBridgeStep('wf-step-b', 'Audit deps', 'auditor'),
-    ]);
-    assert.equal(w0a.exitCode, 0);
-    assert.equal(w0b.exitCode, 0);
-    assert.match(w0a.output, /\[agent=planner\] Echo: Plan auth/);
-    assert.match(w0b.output, /\[agent=auditor\] Echo: Audit deps/);
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${baseUrl}/session/coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'spawn:planner' }),
+    });
+    await fetch(`${baseUrl}/session/coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'spawn:auditor' }),
+    });
+    await fetch(`${baseUrl}/session/coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'complete:planner' }),
+    });
+    await fetch(`${baseUrl}/session/coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'complete:auditor' }),
+    });
+    await fetch(`${baseUrl}/session/coord-wf/input`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'exit' }),
+    });
 
-    // Sequential failure & retry in wave 1 with upstream handoff context
-    const handoffPrompt = `Upstream:\n${w0a.output}\n${w0b.output}`;
-    const failedRun = await runBridgeStep('wf-step-fail', `${handoffPrompt}\n__FAIL__`, 'worker');
-    assert.equal(failedRun.exitCode, 1);
+    const { events } = await ssePromise;
+    const teammates = events
+      .filter((e) => e.type === 'claude:teammate')
+      .map((e) => `${e.teammate?.name}:${e.teammate?.status}`);
+    assert.ok(teammates.includes('planner:running'));
+    assert.ok(teammates.includes('auditor:running'));
+    assert.ok(teammates.includes('planner:completed'));
+    assert.ok(teammates.includes('auditor:completed'));
 
-    const retriedRun = await runBridgeStep('wf-step-retry', `${handoffPrompt}\nApply patch`, 'worker');
-    assert.equal(retriedRun.exitCode, 0);
-    assert.match(retriedRun.output, /\[agent=worker\] Echo:/);
-    assert.match(retriedRun.output, /\[agent=planner\]/);
+    const ptyText = events
+      .filter((e) => e.type === 'claude:pty_data')
+      .map((e) => e.cleanText)
+      .join('');
+    assert.match(ptyText, /Coordinator Goal: Ship auth module/);
   } finally {
     await handle.stop();
     if (prevCli === undefined) delete process.env.CLAUDE_CLI_PATH;
@@ -646,3 +675,4 @@ test('Multi-agent Bridge orchestration runs parallel & sequential steps with han
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+

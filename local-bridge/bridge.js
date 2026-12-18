@@ -13,6 +13,7 @@ const {
   execResolvedCli,
   spawnResolvedCli,
   terminateProcessTree,
+  terminateProcessTreeAsync,
 } = require('./cliResolver');
 const {
   inspectPtySupport,
@@ -679,10 +680,8 @@ function buildInteractiveClaudeCliArgs({
     args.push('--bare');
   }
 
-  if (typeof prompt === 'string' && prompt.trim()) {
-    args.push(prompt.trim());
-  }
-
+  // Note: Never pass long or multi-line coordinator prompts as Windows CLI argv;
+  // /session/interactive/start delivers the initial prompt safely via PTY stdin.
   return { args };
 }
 
@@ -2628,7 +2627,18 @@ function createBridgeApp(options = {}) {
     }, runTimeoutMs);
     if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
 
-    activeRuns.set(conversationId, { child, startedAt: Date.now(), timeoutTimer });
+    const closePromise = new Promise((resolveClose) => {
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        resolveClose();
+      };
+      child.once('close', settle);
+      child.once('error', settle);
+    });
+
+    activeRuns.set(conversationId, { child, startedAt: Date.now(), timeoutTimer, closePromise });
     logger.info('Menjalankan sesi Claude Code', { conversationId, cliKind: capabilities.cliKind });
 
     if (useInputStreamJson && child.stdin && !child.stdin.destroyed) {
@@ -2738,7 +2748,7 @@ function createBridgeApp(options = {}) {
     });
   });
 
-  app.post('/session/:conversationId/stop', requireAuth, (req, res) => {
+  app.post('/session/:conversationId/stop', requireAuth, async (req, res) => {
     const { conversationId } = req.params;
     if (!SAFE_CONV_ID_RE.test(conversationId || '')) {
       return res.status(400).json({ error: 'conversationId tidak valid.' });
@@ -2749,20 +2759,32 @@ function createBridgeApp(options = {}) {
     }
     clearTimeout(run.timeoutTimer);
     if (run.teamsWatchTimer) clearInterval(run.teamsWatchTimer);
+    if (run.initialPromptTimer) clearTimeout(run.initialPromptTimer);
+    broadcastToConversation(conversationId, {
+      type: 'session:stopped',
+      message: 'Eksekusi dihentikan oleh pengguna.',
+    });
     if (run.mode === 'interactive' && run.pty) {
       try {
         run.pty.writeInput('\x03');
       } catch {
         // ignore
       }
-      run.pty.terminate();
+      await (typeof run.pty.terminateAsync === 'function'
+        ? run.pty.terminateAsync()
+        : terminateProcessTreeAsync(run.child));
     } else {
-      terminateProcessTree(run.child);
+      await terminateProcessTreeAsync(run.child);
     }
-    broadcastToConversation(conversationId, {
-      type: 'session:stopped',
-      message: 'Eksekusi dihentikan oleh pengguna.',
-    });
+    if (run.closePromise) {
+      await Promise.race([
+        run.closePromise,
+        new Promise((resolve) => setTimeout(resolve, 400)),
+      ]);
+    }
+    if (activeRuns.get(conversationId) === run) {
+      activeRuns.delete(conversationId);
+    }
     return res.status(200).json({ stopped: true });
   });
 
@@ -2818,6 +2840,42 @@ function createBridgeApp(options = {}) {
   // =========================================================================
   // INTERACTIVE PTY & NATIVE CLAUDE CODE AGENT TEAMS SESSION PATH
   // =========================================================================
+  function readTeamTasksByOwner(teamName, workspaceDir) {
+    const byOwner = new Map();
+    const taskRoots = [
+      path.join(workspaceDir, '.claude', 'tasks', teamName),
+      path.join(os.homedir(), '.claude', 'tasks', teamName),
+    ];
+    for (const dir of taskRoots) {
+      if (!fs.existsSync(dir)) continue;
+      let files;
+      try {
+        files = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        try {
+          const t = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+          if (!t || typeof t !== 'object') continue;
+          const owner = String(t.owner || '').trim();
+          if (!owner) continue;
+          const list = byOwner.get(owner) || [];
+          list.push({
+            id: String(t.id || file),
+            status: String(t.status || 'pending'),
+            subject: String(t.activeForm || t.subject || t.description || '').trim(),
+          });
+          byOwner.set(owner, list);
+        } catch {
+          // Ignore transient partial task JSON
+        }
+      }
+    }
+    return byOwner;
+  }
+
   function scanTeamDiskArtifacts(workspaceDir, startedAtMs, knownTeammatesMap) {
     const teamRoots = [
       path.join(workspaceDir, '.claude', 'teams'),
@@ -2840,17 +2898,34 @@ function createBridgeApp(options = {}) {
           const st = fs.statSync(cfgPath);
           if (st.mtimeMs + 1000 < startedAtMs) continue;
           const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          const tasksByOwner = readTeamTasksByOwner(entry.name, workspaceDir);
           const members = Array.isArray(cfg?.members) ? cfg.members : [];
           for (const member of members) {
             if (!member || typeof member !== 'object') continue;
             const rawName = String(member.name || member.agentId || '').trim();
             if (!rawName || /^team-lead$/i.test(rawName)) continue;
             const id = `tm-${entry.name}-${rawName}`.replace(/[^a-zA-Z0-9_-]/g, '-');
-            const status =
+            const ownerTasks = tasksByOwner.get(rawName) || [];
+            const activeTask = ownerTasks.find((t) => t.status === 'in_progress');
+            const completedTasks = ownerTasks.filter((t) => t.status === 'completed');
+            const allTasksDone =
+              ownerTasks.length > 0 && completedTasks.length === ownerTasks.length;
+
+            let status =
               member.status === 'completed' || member.status === 'idle' || member.status === 'stopped'
                 ? member.status
                 : 'running';
-            const task = String(member.task || member.description || member.agentType || 'Teammate').slice(0, 240);
+            if (activeTask) status = 'running';
+            else if (allTasksDone) status = 'completed';
+
+            const task = String(
+              activeTask?.subject ||
+                completedTasks[completedTasks.length - 1]?.subject ||
+                member.task ||
+                member.description ||
+                member.agentType ||
+                'Teammate'
+            ).slice(0, 240);
             const sig = `${status}::${task}`;
             if (knownTeammatesMap.get(id) === sig) continue;
             knownTeammatesMap.set(id, sig);
@@ -2920,7 +2995,8 @@ function createBridgeApp(options = {}) {
     }
 
     // 2. Native interactive terminal output patterns emitted by Claude Code CLI Agent Teams
-    const spawnMatch = trimmed.match(/^(?:Spawned teammate|Teammate spawned|Agent team member)\s+[:#@-]?([a-zA-Z0-9._-]{1,48})(?:\s*[-–:]\s*(.+))?$/i);
+    const spawnMatch =
+      trimmed.match(/^(?:Spawned teammate|Created teammate|Teammate spawned|Agent team member)\s+[:#@-]?([a-zA-Z0-9._-]{1,48})(?:\s*[-–:]\s*(.+))?$/i);
     if (spawnMatch) {
       const name = spawnMatch[1];
       const task = (spawnMatch[2] || 'Active teammate').trim().slice(0, 240);
@@ -2940,12 +3016,18 @@ function createBridgeApp(options = {}) {
       };
     }
 
-    const doneMatch = trimmed.match(/^Teammate\s+@?([a-zA-Z0-9._-]{1,48})\s+(?:completed|finished|idle|stopped)(?:\s*[-–:]\s*(.+))?$/i);
+    const doneMatch = trimmed.match(/^Teammate\s+@?([a-zA-Z0-9._-]{1,48})\s+(?:completed|finished|idle|stopped|failed|error)(?:\s*[-–:]\s*(.+))?$/i);
     if (doneMatch) {
       const name = doneMatch[1];
       const id = `tm-${name}`.replace(/[^a-zA-Z0-9_-]/g, '-');
-      const status = /idle/i.test(trimmed) ? 'idle' : /stopped/i.test(trimmed) ? 'stopped' : 'completed';
-      const task = (doneMatch[2] || 'Completed task').trim().slice(0, 240);
+      const status = /failed|error/i.test(trimmed)
+        ? 'error'
+        : /idle/i.test(trimmed)
+          ? 'idle'
+          : /stopped/i.test(trimmed)
+            ? 'stopped'
+            : 'completed';
+      const task = (doneMatch[2] || (status === 'error' ? 'Failed task' : 'Completed task')).trim().slice(0, 240);
       knownTeammatesMap.set(id, `${status}::${task}`);
       return {
         kind: 'teammate',
@@ -3100,6 +3182,38 @@ function createBridgeApp(options = {}) {
     }, 1000);
     if (typeof teamsWatchTimer.unref === 'function') teamsWatchTimer.unref();
 
+    const closePromise = new Promise((resolveClose) => {
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        resolveClose();
+      };
+      ptyHandle.child.once('close', settle);
+      ptyHandle.child.once('error', settle);
+    });
+
+    const initialPromptText = typeof prompt === 'string' ? prompt.trim() : '';
+    let initialPromptDispatched = !initialPromptText;
+    const dispatchInitialPrompt = () => {
+      if (initialPromptDispatched) return;
+      initialPromptDispatched = true;
+      const normalized = initialPromptText.replace(/\r\n/g, '\n');
+      const payload = normalized.endsWith('\r') || normalized.endsWith('\n')
+        ? normalized
+        : `${normalized}\r`;
+      ptyHandle.writeInput(payload);
+    };
+
+    const initialPromptTimer = initialPromptText
+      ? setTimeout(() => {
+          dispatchInitialPrompt();
+        }, 350)
+      : null;
+    if (initialPromptTimer && typeof initialPromptTimer.unref === 'function') {
+      initialPromptTimer.unref();
+    }
+
     activeRuns.set(conversationId, {
       mode: 'interactive',
       pty: ptyHandle,
@@ -3107,6 +3221,8 @@ function createBridgeApp(options = {}) {
       startedAt: startedAtMs,
       timeoutTimer,
       teamsWatchTimer,
+      initialPromptTimer,
+      closePromise,
       agentTeams: Boolean(agentTeams),
       cwd: dirCheck.resolved,
     });
@@ -3130,6 +3246,10 @@ function createBridgeApp(options = {}) {
     let capturedSessionId = claudeSessionId || null;
 
     ptyHandle.child.stdout.on('data', (chunk) => {
+      if (!initialPromptDispatched) {
+        if (initialPromptTimer) clearTimeout(initialPromptTimer);
+        dispatchInitialPrompt();
+      }
       const rawText = chunk.toString('utf8');
       let safeRaw = rawText;
       for (const tok of acceptedTokens) {
@@ -3177,6 +3297,7 @@ function createBridgeApp(options = {}) {
 
     const cleanupInteractive = () => {
       const active = activeRuns.get(conversationId);
+      if (initialPromptTimer) clearTimeout(initialPromptTimer);
       if (active && active.child === ptyHandle.child) {
         clearTimeout(active.timeoutTimer);
         if (active.teamsWatchTimer) clearInterval(active.teamsWatchTimer);
@@ -3424,44 +3545,54 @@ async function startBridgeServer(options = {}) {
 
   wss.on('close', () => clearInterval(heartbeatInterval));
 
-  let shuttingDown = false;
+  let shuttingDownPromise = null;
   function stop() {
-    if (shuttingDown) return Promise.resolve();
-    shuttingDown = true;
-    clearInterval(heartbeatInterval);
-    bridge.closeAllSseClients();
-    for (const [, run] of bridge.activeRuns) {
-      clearTimeout(run.timeoutTimer);
-      if (run.teamsWatchTimer) clearInterval(run.teamsWatchTimer);
-      if (run.mode === 'interactive' && run.pty) {
-        run.pty.terminate();
-      } else {
-        terminateProcessTree(run.child);
-      }
-    }
-    bridge.activeRuns.clear();
-    return new Promise((resolve) => {
-      const forceTimer = setTimeout(() => {
-        releaseInstanceLock(lockFile);
-        resolve();
-      }, 3000);
-      if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    if (shuttingDownPromise) return shuttingDownPromise;
+    shuttingDownPromise = (async () => {
+      clearInterval(heartbeatInterval);
+      bridge.closeAllSseClients();
 
-      wss.clients.forEach((client) => {
-        try {
-          client.terminate();
-        } catch {
-          // ignore
+      const teardownTasks = [];
+      for (const [, run] of bridge.activeRuns) {
+        clearTimeout(run.timeoutTimer);
+        if (run.teamsWatchTimer) clearInterval(run.teamsWatchTimer);
+        if (run.initialPromptTimer) clearTimeout(run.initialPromptTimer);
+        const termPromise =
+          run.mode === 'interactive' && run.pty && typeof run.pty.terminateAsync === 'function'
+            ? run.pty.terminateAsync()
+            : terminateProcessTreeAsync(run.child);
+        teardownTasks.push(termPromise);
+        if (run.closePromise) {
+          teardownTasks.push(run.closePromise);
         }
-      });
-      wss.close(() => {
-        server.close(() => {
-          clearTimeout(forceTimer);
+      }
+      await Promise.allSettled(teardownTasks);
+      bridge.activeRuns.clear();
+
+      await new Promise((resolve) => {
+        const forceTimer = setTimeout(() => {
           releaseInstanceLock(lockFile);
           resolve();
+        }, 3000);
+        if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+        wss.clients.forEach((client) => {
+          try {
+            client.terminate();
+          } catch {
+            // ignore
+          }
+        });
+        wss.close(() => {
+          server.close(() => {
+            clearTimeout(forceTimer);
+            releaseInstanceLock(lockFile);
+            resolve();
+          });
         });
       });
-    });
+    })();
+    return shuttingDownPromise;
   }
 
   try {

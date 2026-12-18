@@ -95,7 +95,7 @@ test('terminateProcessTree live taskkill check (Windows only)', { skip: process.
   terminateProcessTree(null);
 });
 
-test('Windows ConPTY backend helper enforces CreatePseudoConsole with win32-conpty driver', () => {
+test('Windows ConPTY backend detection validates real PowerShell & Windows build without false positives', () => {
   const { inspectPtySupport } = require('../local-bridge/ptyRunner.js');
   const winConPtyPath = path.resolve(process.cwd(), 'local-bridge', 'conpty-win.ps1');
   assert.equal(fs.existsSync(winConPtyPath), true);
@@ -103,6 +103,86 @@ test('Windows ConPTY backend helper enforces CreatePseudoConsole with win32-conp
   assert.match(psSrc, /CreatePseudoConsole/);
   assert.match(psSrc, /ResizePseudoConsole/);
   assert.match(psSrc, /EXTENDED_STARTUPINFO_PRESENT/);
-  const probe = inspectPtySupport('win32');
-  assert.equal(probe.backend, 'conpty-win');
+  assert.match(psSrc, /CreateJobObjectW/);
+
+  // Non-Windows without PowerShell must return supported: false (no || true false positive)
+  if (process.platform !== 'win32') {
+    const nativeProbe = inspectPtySupport('win32');
+    assert.equal(nativeProbe.supported, false);
+    assert.equal(nativeProbe.backend, null);
+  }
+
+  // Validated mock probe with Windows 11 build + working PowerShell succeeds
+  const validProbe = inspectPtySupport('win32', {
+    existsFn: () => true,
+    osReleaseFn: () => '10.0.22631',
+    execFileSyncFn: () => Buffer.from('5\n'),
+  });
+  assert.equal(validProbe.supported, true);
+  assert.equal(validProbe.backend, 'conpty-win');
+
+  // Legacy Windows build < 17763 must fail validation cleanly
+  const oldBuildProbe = inspectPtySupport('win32', {
+    existsFn: () => true,
+    osReleaseFn: () => '10.0.16299',
+    execFileSyncFn: () => Buffer.from('5\n'),
+  });
+  assert.equal(oldBuildProbe.supported, false);
+  assert.equal(oldBuildProbe.backend, null);
+
+  // Failing PowerShell execution must fail validation cleanly
+  const failingPsProbe = inspectPtySupport('win32', {
+    existsFn: () => true,
+    osReleaseFn: () => '10.0.22631',
+    execFileSyncFn: () => {
+      throw new Error('powershell failed');
+    },
+  });
+  assert.equal(failingPsProbe.supported, false);
+  assert.equal(failingPsProbe.backend, null);
 });
+
+test(
+  'Windows live ConPTY spawns interactive process and releases cwd lock before rmSync (Windows only)',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { inspectPtySupport, spawnInteractivePtyCli, stripAnsiSequences } = require('../local-bridge/ptyRunner.js');
+    const probe = inspectPtySupport('win32');
+    assert.equal(probe.supported, true);
+    assert.equal(probe.backend, 'conpty-win');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-cc-conpty-win-'));
+    const fixtureCli = path.resolve(process.cwd(), 'tests', 'fixtures', 'mock-claude-cli.mjs');
+    const pty = spawnInteractivePtyCli(
+      {
+        found: true,
+        kind: 'script',
+        executablePath: fixtureCli,
+        nodeExecutablePath: process.execPath,
+        nodeScriptPath: fixtureCli,
+      },
+      ['--teammate-mode', 'in-process'],
+      {
+        cwd: tmpDir,
+        env: { ...process.env, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1' },
+      }
+    );
+
+    let out = '';
+    pty.child.stdout.on('data', (chunk) => {
+      out += stripAnsiSequences(chunk.toString('utf8'));
+    });
+
+    await new Promise((r) => setTimeout(r, 800));
+    pty.writeInput('spawn\r');
+    await new Promise((r) => setTimeout(r, 500));
+    assert.match(out, /"isTTY":\s*true/);
+    assert.match(out, /"agentTeamsEnv":\s*true/);
+
+    await pty.terminateAsync(4000);
+    // Strict cleanup without retrying/swallowing EBUSY
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(tmpDir), false);
+  }
+);
+
