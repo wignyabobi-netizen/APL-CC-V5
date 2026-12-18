@@ -1,0 +1,14 @@
+{
+  "name": "claude-code-local-bridge",
+  "version": "1.0.0",
+  "description": "Local Bridge server connecting Claude Code Studio with the local CLI",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  }
+}

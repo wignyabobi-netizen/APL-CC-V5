@@ -1,0 +1,43 @@
+appId: io.aplcc.claudecodestudio
+productName: Claude Code Studio
+copyright: Copyright (c) 2026 APL-CC-V4
+directories:
+  output: release
+asar: true
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!tests/**/*"
+  - "!**/mock-claude-cli*"
+  - "!**/*.test.*"
+  - "!**/*.spec.*"
+  - "!docs/**/*"
+  - "!.github/**/*"
+  - "!src/**/*"
+  - "!electron/**/*"
+extraResources:
+  - from: local-bridge
+    to: local-bridge
+    filter:
+      - "**/*"
+      - "!**/*.test.js"
+      - "!**/*.spec.js"
+      - "!node_modules/.cache/**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  # Code signing is intentionally NOT configured yet (no certificate/HSM in repo).
+  # Windows SmartScreen may warn on unsigned builds until a valid signing cert is supplied in CI.
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  deleteAppDataOnUninstall: false
+  include: packaging/installer.nsh
+publish: null

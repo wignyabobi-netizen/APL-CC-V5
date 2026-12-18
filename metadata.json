@@ -1,0 +1,6 @@
+{
+  "name": "Claude Code Studio",
+  "description": "Antarmuka studio desktop yang ditenagai native Claude Code CLI dengan streaming session Local Bridge, pemantauan Peta Agent per session, serta pengelolaan Skills, Plugin, dan MCP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

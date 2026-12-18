@@ -1,0 +1,68 @@
+name: APL-CC-V4 CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install root dependencies cleanly via lockfile
+        run: npm ci --no-audit --no-fund
+      - name: Install Local Bridge dependencies cleanly via lockfile
+        run: npm --prefix local-bridge ci --no-audit --no-fund
+      - name: Type-check web and Electron
+        run: |
+          npm run lint
+          npx tsc -p tsconfig.electron.json --noEmit
+      - name: Run unit, security, migration, and contract tests
+        run: npm test
+      - name: Run Local Bridge integration tests
+        run: npm run test:bridge
+      - name: Build web and Electron desktop bundles
+        run: npm run build:desktop
+      - name: Install Playwright Chromium & system dependencies
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright Web E2E
+        run: npm run test:e2e
+      - name: Run Electron desktop runtime E2E under Xvfb
+        run: xvfb-run -a node --test tests/electron/smoke.spec.mjs
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install root dependencies cleanly via lockfile
+        run: npm ci --no-audit --no-fund
+      - name: Install Local Bridge dependencies cleanly via lockfile
+        run: npm --prefix local-bridge ci --no-audit --no-fund
+      - name: Type-check web and Electron
+        run: |
+          npm run lint
+          npx tsc -p tsconfig.electron.json --noEmit
+      - name: Run tests (including Windows process checks)
+        run: |
+          npm test
+          npm run test:bridge
+      - name: Build unsigned Windows NSIS installer
+        run: npm run package:win
+      - name: Run real Electron desktop runtime E2E on Windows
+        run: node --test tests/electron/smoke.spec.mjs
+      - name: Upload NSIS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apl-cc-v4-win-nsis-unsigned
+          path: release/*.exe
+          if-no-files-found: error
